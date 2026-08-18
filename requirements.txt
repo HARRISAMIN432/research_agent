@@ -19,3 +19,4 @@ langgraph-checkpoint-postgres
 mcp
 langchain-mcp-adapters
 pytest
+pytest-asyncio
