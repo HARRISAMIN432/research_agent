@@ -1,0 +1,106 @@
+{
+  "cases": [
+    {
+      "id": "case_001_moon_landing",
+      "query": "When did the first crewed Moon landing happen and who was aboard?",
+      "subtask": {"id": "st1", "description": "Find the date and crew of the first crewed Moon landing", "kind": "web"},
+      "sources": [
+        {
+          "type": "web",
+          "source": "https://example.com/apollo11",
+          "title": "Apollo 11",
+          "content": "Apollo 11 was the spaceflight that first landed humans on the Moon. Commander Neil Armstrong and lunar module pilot Buzz Aldrin landed the Apollo Lunar Module Eagle on July 20, 1969. Command module pilot Michael Collins piloted the command module Columbia alone in lunar orbit."
+        }
+      ],
+      "expected_claims": [
+        "Apollo 11 was the first spaceflight to land humans on the Moon.",
+        "Neil Armstrong and Buzz Aldrin landed the Apollo Lunar Module Eagle on the Moon on July 20, 1969.",
+        "Michael Collins piloted the command module Columbia alone in lunar orbit during Apollo 11."
+      ],
+      "claim_verifications": [
+        {
+          "claim": "Neil Armstrong and Buzz Aldrin landed on the Moon on July 20, 1969.",
+          "passage": "Commander Neil Armstrong and lunar module pilot Buzz Aldrin landed the Apollo Lunar Module Eagle on July 20, 1969.",
+          "expected_verdict": "SUPPORTED",
+          "min_confidence": 0.8
+        },
+        {
+          "claim": "Michael Collins landed on the Moon alongside Armstrong and Aldrin.",
+          "passage": "Command module pilot Michael Collins piloted the command module Columbia alone in lunar orbit.",
+          "expected_verdict": "CONTRADICTED",
+          "min_confidence": 0.7
+        }
+      ]
+    },
+    {
+      "id": "case_002_insufficient_evidence",
+      "query": "What was Apollo 11's total mission cost?",
+      "subtask": {"id": "st1", "description": "Find the total cost of the Apollo 11 mission", "kind": "web"},
+      "sources": [
+        {
+          "type": "web",
+          "source": "https://example.com/apollo11",
+          "title": "Apollo 11",
+          "content": "Apollo 11 was the spaceflight that first landed humans on the Moon. The mission launched from Kennedy Space Center on July 16, 1969."
+        }
+      ],
+      "expected_claims": [
+        "Apollo 11 launched from Kennedy Space Center on July 16, 1969."
+      ],
+      "claim_verifications": [
+        {
+          "claim": "The Apollo 11 mission cost approximately $355 million.",
+          "passage": "Apollo 11 was the spaceflight that first landed humans on the Moon. The mission launched from Kennedy Space Center on July 16, 1969.",
+          "expected_verdict": "INSUFFICIENT",
+          "min_confidence": 0.5
+        }
+      ]
+    },
+    {
+      "id": "case_003_two_subtopics_same_subtask",
+      "query": "What are the health benefits and risks of regular running?",
+      "subtask": {"id": "st1", "description": "Find documented health benefits and risks of regular running", "kind": "kb"},
+      "sources": [
+        {
+          "type": "kb",
+          "source": "documents/notes/running_health.md",
+          "content": "Regular running improves cardiovascular fitness and can lower resting heart rate over time. However, high weekly mileage without adequate recovery is associated with increased risk of overuse injuries such as stress fractures and tendinopathy."
+        }
+      ],
+      "expected_claims": [
+        "Regular running improves cardiovascular fitness.",
+        "Regular running can lower resting heart rate over time.",
+        "High weekly running mileage without adequate recovery is associated with increased risk of overuse injuries such as stress fractures and tendinopathy."
+      ],
+      "claim_verifications": [
+        {
+          "claim": "Running lowers resting heart rate over time.",
+          "passage": "Regular running improves cardiovascular fitness and can lower resting heart rate over time.",
+          "expected_verdict": "SUPPORTED",
+          "min_confidence": 0.7
+        },
+        {
+          "claim": "Running has no association with injury risk regardless of mileage.",
+          "passage": "High weekly mileage without adequate recovery is associated with increased risk of overuse injuries such as stress fractures and tendinopathy.",
+          "expected_verdict": "CONTRADICTED",
+          "min_confidence": 0.7
+        }
+      ]
+    },
+    {
+      "id": "case_004_no_usable_claims",
+      "query": "What should I name my new startup?",
+      "subtask": {"id": "st1", "description": "Find naming recommendations for the user's startup", "kind": "web"},
+      "sources": [
+        {
+          "type": "web",
+          "source": "https://example.com/opinion",
+          "title": "Naming advice",
+          "content": "Picking a great startup name is more art than science, and honestly any name can work if the product is good enough. Trust your gut."
+        }
+      ],
+      "expected_claims": [],
+      "claim_verifications": []
+    }
+  ]
+}
