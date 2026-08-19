@@ -1,5 +1,5 @@
-from research_mcp_server.db.metadata_store import save_research as _save
-from research_mcp_server.schemas import SaveResearchInput, SaveResearchOutput
+from app.research_mcp_server.db.metadata_store import save_research as _save
+from app.research_mcp_server.schemas import SaveResearchInput, SaveResearchOutput
 
 
 def save_research(input: SaveResearchInput) -> SaveResearchOutput:

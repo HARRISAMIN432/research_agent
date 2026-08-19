@@ -1,5 +1,5 @@
-from research_mcp_server.db.vector_store import get_document_full_text
-from research_mcp_server.schemas import RetrieveDocumentInput, RetrieveDocumentOutput
+from app.research_mcp_server.db.vector_store import get_document_full_text
+from app.research_mcp_server.schemas import RetrieveDocumentInput, RetrieveDocumentOutput
 
 
 def retrieve_document(input: RetrieveDocumentInput) -> RetrieveDocumentOutput:

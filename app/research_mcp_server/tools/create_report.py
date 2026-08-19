@@ -1,5 +1,5 @@
-from research_mcp_server.db.metadata_store import create_report as _create
-from research_mcp_server.schemas import CreateReportInput, CreateReportOutput
+from app.research_mcp_server.db.metadata_store import create_report as _create
+from app.research_mcp_server.schemas import CreateReportInput, CreateReportOutput
 
 
 def create_report(input: CreateReportInput) -> CreateReportOutput:

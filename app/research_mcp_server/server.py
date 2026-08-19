@@ -34,7 +34,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import AnyHttpUrl
 
 from app.config import settings
-from research_mcp_server.schemas import (
+from app.research_mcp_server.schemas import (
     CreateReportInput,
     GetSourceMetadataInput,
     RetrieveDocumentInput,

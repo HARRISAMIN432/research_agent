@@ -6,9 +6,9 @@ Requires: docker compose db running, rag.ingest already run.
 
 Run: python -m research_mcp_server.smoke_test
 """
-from research_mcp_server.schemas import GetSourceMetadataInput, SearchDocumentsInput
-from research_mcp_server.tools.get_source_metadata import get_source_metadata
-from research_mcp_server.tools.search_documents import search_documents
+from app.research_mcp_server.schemas import GetSourceMetadataInput, SearchDocumentsInput
+from app.research_mcp_server.tools.get_source_metadata import get_source_metadata
+from app.research_mcp_server.tools.search_documents import search_documents
 
 
 def main() -> None:

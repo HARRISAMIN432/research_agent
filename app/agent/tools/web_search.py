@@ -1,13 +1,8 @@
-"""
-search_web(query) -> list of {title, url, snippet}.
-
-Uses Tavily if TAVILY_API_KEY is set (best results for agentic search — it's
-built for this). Falls back to DuckDuckGo (no key needed, weaker results) so
-the graph still runs with zero paid keys. Swap/extend providers here only —
-nodes should never call a search SDK directly.
-"""
+from dotenv import load_dotenv
 import logging
 import os
+
+load_dotenv()
 
 logger = logging.getLogger("agent.tools.web_search")
 
@@ -32,10 +27,13 @@ def _search_tavily(query: str, max_results: int, api_key: str) -> list[dict]:
 
 def _search_duckduckgo(query: str, max_results: int) -> list[dict]:
     try:
-        from duckduckgo_search import DDGS
+        from ddgs import DDGS
     except ImportError:
-        logger.error("Neither TAVILY_API_KEY nor duckduckgo_search available — no search backend.")
-        return []
+        try:
+            from duckduckgo_search import DDGS
+        except ImportError:
+            logger.error("Neither TAVILY_API_KEY, ddgs, nor duckduckgo_search available — no search backend.")
+            return []
 
     with DDGS() as ddgs:
         results = list(ddgs.text(query, max_results=max_results))

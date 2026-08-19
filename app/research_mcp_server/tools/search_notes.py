@@ -1,8 +1,8 @@
 """search_notes is search_documents pinned to category='notes' — kept as a
 separate tool because it's a distinct concept to the agent/LLM (personal
 notes vs. general knowledge base), not because the implementation differs."""
-from research_mcp_server.db.vector_store import search_documents as _search
-from research_mcp_server.schemas import (
+from app.research_mcp_server.db.vector_store import search_documents as _search
+from app.research_mcp_server.schemas import (
     SearchDocumentsResultItem,
     SearchNotesInput,
     SearchNotesOutput,

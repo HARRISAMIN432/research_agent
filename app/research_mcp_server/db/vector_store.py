@@ -8,9 +8,9 @@ delegating and own its own query — not yet.
 """
 from sqlalchemy import select
 
-from db.models import Chunk, Document
-from db.session import get_session
-from rag.retriever import RetrievedChunk, retrieve
+from app.db.models import Chunk, Document
+from app.db.session import get_session
+from app.rag.retriever import RetrievedChunk, retrieve
 
 
 def search_documents(query: str, top_k: int = 6, category: str | None = None) -> list[RetrievedChunk]:

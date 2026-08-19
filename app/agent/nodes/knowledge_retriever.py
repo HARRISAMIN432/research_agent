@@ -1,32 +1,4 @@
-"""
-Knowledge retriever: for each sub-task tagged 'kb' or 'both', queries the
-knowledge base.
-
-Gap 1 fix (was: "MCP integration isn't actually true end-to-end yet"): this
-node now calls the Research MCP Server's `search_documents` tool via a
-LangChain tool object (loaded once at graph-build time by
-`agent/mcp_client.get_research_mcp_tools()` and passed in here), instead of
-calling `rag/retriever.py` directly. `rag/retriever.py` is still the thing
-doing the actual pgvector query — it just does it inside the MCP server
-process now (`research_mcp_server/db/vector_store.py` delegates to it),
-not in-process here.
-
-ASSUMPTION FLAGGED, please confirm: MCP tools from langchain_mcp_adapters
-are async-native (their session is async), so this node is now `async def`.
-I don't have smoke_test.py/run_review.py, so I don't know whether the
-compiled graph is currently invoked with `.invoke()` (sync) or `.ainvoke()`
-(async) elsewhere in the codebase. If those call sites use `.invoke()`,
-they'll need to switch to `.ainvoke()`/`.astream()` once `tools` is passed
-into build_graph() — LangGraph errors if an async node is run through the
-sync entrypoint. Flagging rather than guessing which one is actually true
-today.
-
-Backwards-compat fallback: if no `tools` are supplied (e.g. existing tests,
-or running without the MCP server up), this falls back to the old direct
-`rag/retriever.py` call so nothing that depended on the old behavior breaks
-silently. Once the MCP server is a hard requirement, delete the fallback
-branch and make `tools` required.
-"""
+import json
 import logging
 
 from app.agent.schemas import RetrievedDoc
@@ -44,86 +16,195 @@ def _find_tool(tools, name: str):
     return None
 
 
-async def knowledge_retriever_node(state: ResearchState, tools: list | None = None) -> dict:
+def _parse_search_documents_result(raw_result) -> dict:
+    """
+    Normalize langchain_mcp_adapters MCP tool output into a dictionary.
+
+    Expected MCP payload:
+
+        {
+            "results": [...]
+        }
+
+    Depending on the adapter version, raw_result may be:
+
+    1. dict
+    2. JSON string
+    3. list of MCP content blocks:
+       [{"type": "text", "text": "{...}"}]
+    """
+
+    # Case 1: already parsed dictionary
+    if isinstance(raw_result, dict):
+        return raw_result
+
+    # Case 2: JSON string
+    if isinstance(raw_result, str):
+        try:
+            parsed = json.loads(raw_result)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "search_documents returned invalid JSON"
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                f"search_documents JSON payload must be a dict, "
+                f"got {type(parsed).__name__}"
+            )
+
+        return parsed
+
+    # Case 3: MCP content blocks
+    if isinstance(raw_result, list):
+        for block in raw_result:
+            if not isinstance(block, dict):
+                continue
+
+            if block.get("type") != "text":
+                continue
+
+            text = block.get("text")
+            if not text:
+                continue
+
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "search_documents MCP text content is not valid JSON"
+                ) from exc
+
+            if not isinstance(parsed, dict):
+                raise ValueError(
+                    f"search_documents MCP payload must be a dict, "
+                    f"got {type(parsed).__name__}"
+                )
+
+            return parsed
+
+    raise ValueError(
+        f"Unexpected search_documents result type: "
+        f"{type(raw_result).__name__}"
+    )
+
+
+async def knowledge_retriever_node(
+    state: ResearchState,
+    tools: list | None = None,
+) -> dict:
     plan = state.get("plan", [])
+
     docs: list[RetrievedDoc] = []
     errors: list[str] = []
 
-    kb_subtasks = [t for t in plan if t.kind in ("kb", "both")]
+    kb_subtasks = [
+        t for t in plan
+        if t.kind in ("kb", "both")
+    ]
+
+    if not kb_subtasks:
+        logger.info("No knowledge-base subtasks to process")
+        return {
+            "retrieved_docs": docs,
+            "errors": errors,
+        }
 
     if tools is None:
-        # Fallback path — MCP tools weren't passed in. Preserves the old
-        # Phase 3-4 behavior rather than failing outright. See module
-        # docstring: delete this branch once MCP is a hard requirement.
-        logger.warning(
-            "knowledge_retriever_node called without MCP tools — falling back to "
-            "rag/retriever.py directly. MCP is not actually being used for this run."
+        error = (
+            "knowledge_retriever_node requires MCP tools, "
+            "but none were provided"
         )
-        from app.rag.retriever import retrieve
+        logger.error(error)
 
-        for subtask in kb_subtasks:
-            try:
-                results = retrieve(subtask.description)
-            except Exception as e:  # noqa: BLE001
-                errors.append(f"knowledge retrieval failed for subtask {subtask.id}: {e}")
-                continue
-            for r in results:
-                docs.append(
-                    RetrievedDoc(
-                        subtask_id=subtask.id,
-                        source_path=r.source_path,
-                        content=r.content,
-                        distance=r.distance,
-                    )
-                )
-        logger.info(
-            "Knowledge retriever (fallback) produced %d docs across %d sub-tasks", len(docs), len(kb_subtasks)
-        )
-        return {"retrieved_docs": docs, "errors": errors}
+        return {
+            "retrieved_docs": docs,
+            "errors": [error],
+        }
 
-    search_documents_tool = _find_tool(tools, SEARCH_DOCUMENTS_TOOL_NAME)
+    search_documents_tool = _find_tool(
+        tools,
+        SEARCH_DOCUMENTS_TOOL_NAME,
+    )
+
     if search_documents_tool is None:
-        errors.append(
-            f"MCP tools were provided but no '{SEARCH_DOCUMENTS_TOOL_NAME}' tool was found "
-            f"among them (got: {[t.name for t in tools]})"
+        error = (
+            f"MCP tools were provided but no "
+            f"'{SEARCH_DOCUMENTS_TOOL_NAME}' tool was found "
+            f"(got: {[t.name for t in tools]})"
         )
-        logger.error(errors[-1])
-        return {"retrieved_docs": docs, "errors": errors}
+
+        logger.error(error)
+
+        return {
+            "retrieved_docs": docs,
+            "errors": [error],
+        }
 
     for subtask in kb_subtasks:
         try:
-            # SearchDocumentsInput fields: query, top_k, category
-            # (research_mcp_server/schemas.py). category is left unset —
-            # SubTask doesn't currently carry a category filter.
-            raw_result = await search_documents_tool.ainvoke({"query": subtask.description})
-        except Exception as e:  # noqa: BLE001
-            errors.append(f"knowledge retrieval (MCP) failed for subtask {subtask.id}: {e}")
-            continue
-
-        # search_documents returns SearchDocumentsOutput.model_dump():
-        # {"results": [{"chunk_id", "document_id", "source_path", "category",
-        # "content", "distance"}, ...]}. langchain_mcp_adapters tool results
-        # can come back as the dict directly or as a JSON string depending on
-        # adapter version — handle both rather than assuming one.
-        result_dict = raw_result
-        if isinstance(raw_result, str):
-            import json
-
-            try:
-                result_dict = json.loads(raw_result)
-            except json.JSONDecodeError:
-                errors.append(f"could not parse search_documents result for subtask {subtask.id}: not JSON")
-                continue
-
-        for item in result_dict.get("results", []):
-            docs.append(
-                RetrievedDoc(
-                    subtask_id=subtask.id,
-                    source_path=item["source_path"],
-                    content=item["content"],
-                    distance=item["distance"],
-                )
+            raw_result = await search_documents_tool.ainvoke(
+                {
+                    "input": {
+                        "query": subtask.description,
+                    }
+                }
             )
 
-    logger.info("Knowledge retriever (MCP) produced %d docs across %d sub-tasks", len(docs), len(kb_subtasks))
-    return {"retrieved_docs": docs, "errors": errors}
+            logger.debug(
+                "search_documents returned type=%s",
+                type(raw_result).__name__,
+            )
+
+            result_dict = _parse_search_documents_result(
+                raw_result
+            )
+
+        except Exception as e:  # noqa: BLE001
+            errors.append(
+                f"knowledge retrieval (MCP) failed "
+                f"for subtask {subtask.id}: {e}"
+            )
+
+            logger.exception(
+                "Knowledge retrieval failed for subtask %s",
+                subtask.id,
+            )
+
+            continue
+
+        results = result_dict.get("results", [])
+
+        if not isinstance(results, list):
+            errors.append(
+                f"search_documents returned invalid 'results' "
+                f"for subtask {subtask.id}"
+            )
+            continue
+
+        for item in results:
+            try:
+                docs.append(
+                    RetrievedDoc(
+                        subtask_id=subtask.id,
+                        source_path=item["source_path"],
+                        content=item["content"],
+                        distance=item["distance"],
+                    )
+                )
+            except (KeyError, TypeError) as e:
+                errors.append(
+                    f"invalid search_documents result for "
+                    f"subtask {subtask.id}: {e}"
+                )
+
+    logger.info(
+        "Knowledge retriever produced %d docs across %d sub-tasks",
+        len(docs),
+        len(kb_subtasks),
+    )
+
+    return {
+        "retrieved_docs": docs,
+        "errors": errors,
+    }

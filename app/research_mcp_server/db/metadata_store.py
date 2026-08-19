@@ -5,8 +5,8 @@ file never touches Chunk/embedding columns directly.
 """
 from sqlalchemy import select
 
-from db.models import Document, Report, ResearchFinding, ResearchJob
-from db.session import get_session
+from app.db.models import Document, Report, ResearchFinding, ResearchJob
+from app.db.session import get_session
 
 
 def save_research(job_id: str, subtask_id: str, source: str, content: str, title: str = "") -> str:

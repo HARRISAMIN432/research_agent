@@ -1,5 +1,5 @@
-from research_mcp_server.db.vector_store import search_documents as _search
-from research_mcp_server.schemas import (
+from app.research_mcp_server.db.vector_store import search_documents as _search
+from app.research_mcp_server.schemas import (
     SearchDocumentsInput,
     SearchDocumentsOutput,
     SearchDocumentsResultItem,

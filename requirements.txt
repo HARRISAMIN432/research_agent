@@ -5,6 +5,7 @@ langgraph
 langchain-postgres
 sqlalchemy
 psycopg[binary]
+psycopg2-binary
 pgvector
 alembic
 pydantic

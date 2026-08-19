@@ -1,18 +1,36 @@
-"""Central config. Every module reads settings from here — never os.getenv() directly elsewhere."""
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     # LLMs
     openai_api_key: str = ""
-    google_api_key: str = ""
+
+    google_api_key_1: str = ""
+    google_api_key_2: str = ""
+    google_api_key_3: str = ""
+    google_api_key_4: str = ""
+
+    groq_api_key_1: str = ""
+    groq_api_key_2: str = ""
+    groq_api_key_3: str = ""
+    groq_api_key_4: str = ""
+
+    tavily_api_key: str = ""
+
     fallback_model: str = "gpt-4o"
     primary_model: str = "gemini-3.1-flash-lite"
+    gemini_model: str = "gemini-3.1-flash-lite"
+    groq_model: str = "openai/gpt-oss-120b"
+    openai_model: str = "gpt-4o"
 
     # Database
-    database_url: str = "postgresql+psycopg://research:research_dev_password@localhost:5432/research_agent"
+    database_url: str = ""
 
     # Embeddings
     embedding_model: str = "text-embedding-3-small"
@@ -23,15 +41,34 @@ class Settings(BaseSettings):
     chunk_overlap: int = 120
     retrieval_top_k: int = 6
 
-    # Research MCP Server auth (streamable-http transport only — stdio is a
-    # local subprocess pipe and the mcp SDK's auth layer is HTTP-only, so it
-    # never applies there). Static bearer token, not full OAuth: enough to
-    # stop an unauthenticated caller reaching the server over the network,
-    # without pulling in an external auth server this project doesn't have.
-    # Empty string = auth disabled (matches previous behavior; fine for
-    # stdio/local use, NOT fine for a network-reachable streamable-http
-    # deployment — server.py refuses to start with streamable-http + no key).
+    # Research MCP Server auth
     mcp_server_api_key: str = ""
+
+    @property
+    def groq_api_keys(self) -> list[str]:
+        return [
+            key
+            for key in (
+                self.groq_api_key_1,
+                self.groq_api_key_2,
+                self.groq_api_key_3,
+                self.groq_api_key_4,
+            )
+            if key
+        ]
+
+    @property
+    def google_api_keys(self) -> list[str]:
+        return [
+            key
+            for key in (
+                self.google_api_key_1,
+                self.google_api_key_2,
+                self.google_api_key_3,
+                self.google_api_key_4,
+            )
+            if key
+        ]
 
 
 settings = Settings()

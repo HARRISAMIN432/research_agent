@@ -40,10 +40,14 @@ RESEARCH_MCP_SERVER_CONFIG = {
     "research": {
         "transport": "stdio",
         "command": "python",
-        "args": ["-m", "research_mcp_server.server", "--transport", "stdio"],
+        "args": [
+            "-m",
+            "app.research_mcp_server.server",
+            "--transport",
+            "stdio",
+        ],
     }
 }
-
 
 async def get_research_mcp_tools():
     """Returns a list of LangChain-compatible tools backed by the Research MCP

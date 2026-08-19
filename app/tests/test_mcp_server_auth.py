@@ -5,7 +5,7 @@ to start that transport without a key configured. stdio is unaffected.
 """
 import pytest
 
-from research_mcp_server.server import StaticTokenVerifier, _build_mcp, main
+from app.research_mcp_server.server import StaticTokenVerifier, _build_mcp, main
 
 
 class TestStaticTokenVerifier:

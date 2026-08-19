@@ -12,7 +12,6 @@ from app.agent.mcp_client import get_research_mcp_tools
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("agent.run_review")
 
-
 async def start(query: str) -> None:
     thread_id = str(uuid.uuid4())
     tools = await get_research_mcp_tools()
