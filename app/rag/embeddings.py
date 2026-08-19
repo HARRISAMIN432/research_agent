@@ -1,6 +1,6 @@
 from functools import lru_cache
 from langchain_openai import OpenAIEmbeddings
-from config import settings
+from app.config import settings
 
 
 @lru_cache(maxsize=1)

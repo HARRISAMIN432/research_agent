@@ -10,10 +10,10 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from db.models import Chunk, Document
-from db.session import get_session
-from rag.chunking import chunk_text
-from rag.embeddings import embed_texts
+from app.db.models import Chunk, Document
+from app.db.session import get_session
+from app.rag.chunking import chunk_text
+from app.rag.embeddings import embed_texts
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("rag.ingest")

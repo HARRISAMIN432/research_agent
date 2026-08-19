@@ -17,7 +17,7 @@ import uuid
 
 from langgraph.checkpoint.memory import MemorySaver
 
-from agent.graph import build_graph
+from app.agent.graph import build_graph
 
 logging.basicConfig(level=logging.INFO)
 

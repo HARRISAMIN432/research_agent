@@ -30,14 +30,14 @@ import logging
 
 from langgraph.graph import END, StateGraph
 
-from agent.model_router import ModelRouter
-from agent.nodes.evidence_verifier import evidence_verifier_node
-from agent.nodes.human_review import human_review_node
-from agent.nodes.knowledge_retriever import knowledge_retriever_node
-from agent.nodes.planner import planner_node
-from agent.nodes.report_generator import report_generator_node
-from agent.nodes.web_researcher import web_researcher_node
-from agent.state import ResearchState
+from app.agent.model_router import ModelRouter
+from app.agent.nodes.evidence_verifier import evidence_verifier_node
+from app.agent.nodes.human_review import human_review_node
+from app.agent.nodes.knowledge_retriever import knowledge_retriever_node
+from app.agent.nodes.planner import planner_node
+from app.agent.nodes.report_generator import report_generator_node
+from app.agent.nodes.web_researcher import web_researcher_node
+from app.agent.state import ResearchState
 
 logger = logging.getLogger("agent.graph")
 

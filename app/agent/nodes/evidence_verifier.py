@@ -17,9 +17,9 @@ import uuid
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel
 
-from agent.model_router import ModelRouter
-from agent.schemas import Claim, Evidence
-from agent.state import ResearchState
+from app.agent.model_router import ModelRouter
+from app.agent.schemas import Claim, Evidence
+from app.agent.state import ResearchState
 
 logger = logging.getLogger("agent.nodes.evidence_verifier")
 

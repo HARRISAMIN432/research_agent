@@ -11,8 +11,8 @@ import logging
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from agent.model_router import ModelRouter
-from agent.state import ResearchState
+from app.agent.model_router import ModelRouter
+from app.agent.state import ResearchState
 
 logger = logging.getLogger("agent.nodes.report_generator")
 

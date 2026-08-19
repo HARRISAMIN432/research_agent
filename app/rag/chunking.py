@@ -1,7 +1,7 @@
 """Chunking strategy. Keep size/overlap constants here only."""
 import tiktoken
 
-from config import settings
+from app.config import settings
 
 _encoder = tiktoken.get_encoding("cl100k_base")
 

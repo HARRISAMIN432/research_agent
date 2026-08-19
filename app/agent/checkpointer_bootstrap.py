@@ -1,7 +1,10 @@
-"""Run once to create langgraph's checkpoint tables.
-Run: python -m agent.checkpointer_bootstrap"""
-from agent.checkpointer import setup_checkpointer_tables
+import logging
+
+from app.agent.checkpointer import setup_checkpointer_tables
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("agent.checkpointer_bootstrap")
 
 if __name__ == "__main__":
     setup_checkpointer_tables()
-    print("Checkpointer tables created.")
+    logger.info("LangGraph checkpoint tables are set up.")

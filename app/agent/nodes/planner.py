@@ -9,9 +9,9 @@ import logging
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel
 
-from agent.model_router import ModelRouter
-from agent.schemas import SubTask
-from agent.state import ResearchState
+from app.agent.model_router import ModelRouter
+from app.agent.schemas import SubTask
+from app.agent.state import ResearchState
 
 logger = logging.getLogger("agent.nodes.planner")
 

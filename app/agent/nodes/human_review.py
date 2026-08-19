@@ -13,7 +13,7 @@ import logging
 
 from langgraph.types import interrupt
 
-from agent.state import ResearchState
+from app.agent.state import ResearchState
 
 logger = logging.getLogger("agent.nodes.human_review")
 

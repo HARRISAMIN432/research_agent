@@ -33,7 +33,7 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from pydantic import AnyHttpUrl
 
-from config import settings
+from app.config import settings
 from research_mcp_server.schemas import (
     CreateReportInput,
     GetSourceMetadataInput,
@@ -42,12 +42,12 @@ from research_mcp_server.schemas import (
     SearchDocumentsInput,
     SearchNotesInput,
 )
-from research_mcp_server.tools.create_report import create_report as _create_report
-from research_mcp_server.tools.get_source_metadata import get_source_metadata as _get_source_metadata
-from research_mcp_server.tools.retrieve_document import retrieve_document as _retrieve_document
-from research_mcp_server.tools.save_research import save_research as _save_research
-from research_mcp_server.tools.search_documents import search_documents as _search_documents
-from research_mcp_server.tools.search_notes import search_notes as _search_notes
+from app.research_mcp_server.tools.create_report import create_report as _create_report
+from app.research_mcp_server.tools.get_source_metadata import get_source_metadata as _get_source_metadata
+from app.research_mcp_server.tools.retrieve_document import retrieve_document as _retrieve_document
+from app.research_mcp_server.tools.save_research import save_research as _save_research
+from app.research_mcp_server.tools.search_documents import search_documents as _search_documents
+from app.research_mcp_server.tools.search_notes import search_notes as _search_notes
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("research_mcp_server")

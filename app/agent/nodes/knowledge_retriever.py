@@ -29,8 +29,8 @@ branch and make `tools` required.
 """
 import logging
 
-from agent.schemas import RetrievedDoc
-from agent.state import ResearchState
+from app.agent.schemas import RetrievedDoc
+from app.agent.state import ResearchState
 
 logger = logging.getLogger("agent.nodes.knowledge_retriever")
 
@@ -59,7 +59,7 @@ async def knowledge_retriever_node(state: ResearchState, tools: list | None = No
             "knowledge_retriever_node called without MCP tools — falling back to "
             "rag/retriever.py directly. MCP is not actually being used for this run."
         )
-        from rag.retriever import retrieve
+        from app.rag.retriever import retrieve
 
         for subtask in kb_subtasks:
             try:

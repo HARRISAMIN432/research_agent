@@ -17,8 +17,8 @@ import uuid
 
 from langgraph.types import Command
 
-from agent.checkpointer import get_checkpointer
-from agent.graph import build_graph
+from app.agent.checkpointer import get_checkpointer
+from app.agent.graph import build_graph
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("agent.run_review")

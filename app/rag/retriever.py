@@ -7,10 +7,10 @@ from dataclasses import dataclass
 
 from sqlalchemy import select
 
-from config import settings
-from db.models import Chunk, Document
-from db.session import get_session
-from rag.embeddings import embed_query
+from app.config import settings
+from app.db.models import Chunk, Document
+from app.db.session import get_session
+from app.rag.embeddings import embed_query
 
 
 @dataclass

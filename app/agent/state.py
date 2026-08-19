@@ -10,7 +10,7 @@ never mutate state in place, never return the full state back.
 import operator
 from typing import Annotated, Literal, TypedDict
 
-from agent.schemas import Claim, Evidence, RawFinding, RetrievedDoc, SubTask
+from app.agent.schemas import Claim, Evidence, RawFinding, RetrievedDoc, SubTask
 
 
 class ResearchState(TypedDict, total=False):

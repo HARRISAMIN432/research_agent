@@ -7,7 +7,7 @@ Run: python -m rag.smoke_test "your query here"
 """
 import sys
 
-from rag.retriever import retrieve
+from app.rag.retriever import retrieve
 
 
 def main() -> None:

@@ -7,11 +7,11 @@ later if search quality needs it.
 """
 import logging
 
-from agent.schemas import RawFinding
-from agent.state import ResearchState
-from agent.tools.extract_content import extract_content
-from agent.tools.fetch_page import fetch_page
-from agent.tools.web_search import search_web
+from app.agent.schemas import RawFinding
+from app.agent.state import ResearchState
+from app.agent.tools.extract_content import extract_content
+from app.agent.tools.fetch_page import fetch_page
+from app.agent.tools.web_search import search_web
 
 logger = logging.getLogger("agent.nodes.web_researcher")
 

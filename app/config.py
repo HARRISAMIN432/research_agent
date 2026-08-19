@@ -8,8 +8,8 @@ class Settings(BaseSettings):
     # LLMs
     openai_api_key: str = ""
     google_api_key: str = ""
-    primary_model: str = "gpt-4o"
-    fallback_model: str = "gemini-3.1-flash-lite"
+    fallback_model: str = "gpt-4o"
+    primary_model: str = "gemini-3.1-flash-lite"
 
     # Database
     database_url: str = "postgresql+psycopg://research:research_dev_password@localhost:5432/research_agent"

@@ -4,8 +4,8 @@ directly from db/models.py. Fine for local dev bring-up; once Alembic
 migrations exist (Phase 2+), use `alembic upgrade head` instead and treat
 this file as a reference, not the source of truth.
 """
-from db.models import Base
-from db.session import engine, ensure_pgvector_extension
+from app.db.models import Base
+from app.db.session import engine, ensure_pgvector_extension
 
 
 def bootstrap() -> None:
