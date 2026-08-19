@@ -1,23 +1,3 @@
-"""
-Worked example of the two-part interaction human_review_node requires:
-start a job (runs until it hits interrupt()), then separately resume it with
-a decision. The Phase 7 API (api/routes.py) is the production version of
-this same flow: POST /research/stream (start) and
-POST /research/{job_id}/review (resume), streamed over SSE instead of
-printed to stdout. This file is kept for manual CLI testing.
-
-PATCHED for Phase 7: switched .invoke() -> .ainvoke() (via asyncio.run), and
-switched from the sync get_checkpointer() to get_async_checkpointer() —
-see agent/checkpointer.py's module docstring for why the sync PostgresSaver
-isn't safe/correct to use from an async call path. Both patches were
-flagged as unresolved/unverified in earlier phases; both are now fixed.
-
-Run:
-    python -m agent.run_review start "your query"
-    python -m agent.run_review resume <thread_id> approved
-    python -m agent.run_review resume <thread_id> revise "add more on X"
-    python -m agent.run_review resume <thread_id> rejected
-"""
 import asyncio
 import logging
 import sys
@@ -35,11 +15,6 @@ logger = logging.getLogger("agent.run_review")
 
 async def start(query: str) -> None:
     thread_id = str(uuid.uuid4())
-    # NOTE: loading MCP tools here means knowledge_retriever_node goes
-    # through the MCP search_documents tool for this manual run, same as the
-    # API does. Pass tools=None to build_graph() below instead if you want
-    # the old direct rag/retriever.py fallback for a quick local check
-    # without the MCP server running.
     tools = await get_research_mcp_tools()
     async with get_async_checkpointer() as checkpointer:
         graph = build_graph(checkpointer=checkpointer, tools=tools)
