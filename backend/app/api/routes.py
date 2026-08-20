@@ -1,9 +1,17 @@
 """
-POST /research/stream   -- start a job, stream progress + pause for review
-POST /research/{job_id}/review -- resume with a decision, stream the rest
+POST /research/stream           -- start a job, run it as a background task,
+                                    stream from event 0
+POST /research/{job_id}/review  -- resume with a decision, same pattern
+GET  /research/{job_id}/stream  -- (re)connect to a job's in-flight or
+                                    just-finished event stream, optionally
+                                    with `Last-Event-ID` to resume after a
+                                    disconnect instead of replaying from 0
 
-Both endpoints stream Server-Sent Events. Event shape (all events are
-`data: <json>\n\n`):
+The graph run is decoupled from the HTTP response — see api/event_stream.py
+for why and what that does/doesn't cover (single-process only, TTL'd replay
+buffer, etc.). All three endpoints stream Server-Sent Events, each event
+prefixed with an `id: N` line. Event shape (all events are
+`data: <json>\\n\\n`):
 
     {"type": "node_update", "node": str, "model_used": str|None,
      "duration_ms": float}
@@ -11,12 +19,14 @@ Both endpoints stream Server-Sent Events. Event shape (all events are
      "report_draft": str, "total_claims": int, "low_confidence_claims": [...]}
     {"type": "final_report", "job_id": str, "final_report": str}
     {"type": "rejected", "job_id": str, "human_decision": "rejected"}
+    {"type": "status", "job_id": str, "status": str}  -- reconnect-only
+    fallback when the original buffer has expired, see GET .../stream below
     {"type": "error", "detail": str}
 
 See api/main.py's module docstring for the design decisions behind this
-(thread_id == job_id, single-request start+stream, why claims/evidence
-aren't persisted here).
+(thread_id == job_id, why claims/evidence aren't persisted in agent/nodes/).
 """
+import asyncio
 import json
 import logging
 import uuid
@@ -29,9 +39,10 @@ from app.agent.checkpointer import get_async_checkpointer
 from app.agent.graph import build_graph
 from app.agent.model_router import ModelRouter
 from app.api import jobs
+from app.api.event_stream import create_bus, get_bus, schedule_expiry
 from app.api.logging_utils import StepTimer, log_node_event
 from app.api.mcp_tools import call_create_report, tools_by_name
-from app.api.schemas import JobStatusResponse, ReviewRequest, StartResearchAccepted, StartResearchRequest
+from app.api.schemas import JobStatusResponse, ReviewRequest, StartResearchAccepted, StartResearchRequest, JobListItem, JobListResponse
 
 logger = logging.getLogger("api.routes")
 router = APIRouter()
@@ -61,13 +72,19 @@ def _extract_report_id(mcp_result) -> str | None:
     return None
 
 
-async def _stream_graph(
-    graph, inputs, *, job_id: str, thread_id: str, mcp_tools_index: dict, is_resume: bool = False
+async def _run_graph(
+    graph, inputs, *, job_id: str, thread_id: str, mcp_tools_index: dict, bus, is_resume: bool = False
 ):
-    """Shared driver for both the start and resume flows. Yields SSE lines.
-    Handles persistence (job status, create_report) and emits the terminal
-    event itself, so both route handlers can just `return
-    StreamingResponse(_stream_graph(...))`.
+    """Shared driver for both the start and resume flows. PUBLISHES SSE
+    lines into `bus` (api/event_stream.JobEventBus) instead of yielding them
+    directly to an HTTP response — see event_stream.py's module docstring
+    for why. Runs as a background asyncio task; closes `bus` and schedules
+    its expiry in a `finally` so that happens whether the run finished
+    cleanly, paused at an interrupt, or raised.
+
+    Handles persistence (job status, create_report) and publishes the
+    terminal event itself, same responsibilities as the old _stream_graph
+    had — only the delivery mechanism (publish vs. yield) changed.
     """
     config = {"configurable": {"thread_id": thread_id}}
     timer = StepTimer()
@@ -75,8 +92,6 @@ async def _stream_graph(
 
     try:
         async for chunk in graph.astream(inputs, config=config, stream_mode="updates"):
-            duration_ms = timer.elapsed_ms()
-
             if "__interrupt__" in chunk:
                 # Same detection already used by run_review.py/smoke_test.py's
                 # .invoke() result — applied here to a streamed chunk instead.
@@ -85,6 +100,18 @@ async def _stream_graph(
 
             for node_name, partial in chunk.items():
                 model_used = partial.get("model_used") if isinstance(partial, dict) else None
+                # Real per-node duration, timed by the node itself via
+                # graph.py's _with_timing() wrapper — not the old
+                # time-since-last-chunk approximation, which reported the
+                # max of both fan-out nodes as if it were either one's
+                # individual duration. Falls back to the step timer only if
+                # a node somehow didn't go through the wrapper (shouldn't
+                # happen — defensive, not expected in normal operation).
+                node_durations = partial.get("node_durations") if isinstance(partial, dict) else None
+                duration_ms = (
+                    node_durations.get(node_name) if node_durations and node_name in node_durations
+                    else timer.elapsed_ms()
+                )
                 log_node_event(
                     logger,
                     node=node_name,
@@ -93,7 +120,9 @@ async def _stream_graph(
                     duration_ms=duration_ms,
                     model_used=model_used,
                 )
-                yield f"data: {json.dumps({'type': 'node_update', 'node': node_name, 'model_used': model_used, 'duration_ms': round(duration_ms, 1)})}\n\n"
+                await bus.publish(
+                    f"data: {json.dumps({'type': 'node_update', 'node': node_name, 'model_used': model_used, 'duration_ms': round(duration_ms, 1)})}\n\n"
+                )
 
         if interrupted_payload is not None:
             # Full state snapshot needed for claims/evidence, which aren't
@@ -117,13 +146,13 @@ async def _stream_graph(
                     extra={"job_id": job_id},
                 )
 
-            # Persist claims/evidence exactly once per job, on the FIRST
-            # interrupt only (i.e. not on a "revise" resume that interrupts
-            # again) — see jobs.persist_claims_and_evidence's docstring.
-            if not is_resume:
-                jobs.persist_claims_and_evidence(
-                    job_id, state_values.get("claims", []), state_values.get("evidence", [])
-                )
+            # Persist claims/evidence on every interrupt, including "revise"
+            # resumes that interrupt again — safe to call more than once now
+            # that jobs.persist_claims_and_evidence dedups by claim text
+            # (see its docstring for the exact tradeoff this makes).
+            jobs.persist_claims_and_evidence(
+                job_id, state_values.get("claims", []), state_values.get("evidence", [])
+            )
 
             jobs.update_job_status(job_id, "awaiting_review")
 
@@ -135,7 +164,7 @@ async def _stream_graph(
                 "total_claims": interrupted_payload.get("total_claims"),
                 "low_confidence_claims": interrupted_payload.get("low_confidence_claims"),
             }
-            yield f"data: {json.dumps(event)}\n\n"
+            await bus.publish(f"data: {json.dumps(event)}\n\n")
             return
 
         # Loop finished without an interrupt — either the graph completed
@@ -155,18 +184,24 @@ async def _stream_graph(
             if report_id:
                 jobs.record_review_decision(job_id, report_id, "approved", None)
             jobs.update_job_status(job_id, "done")
-            yield f"data: {json.dumps({'type': 'final_report', 'job_id': job_id, 'final_report': final_state['final_report']})}\n\n"
+            await bus.publish(
+                f"data: {json.dumps({'type': 'final_report', 'job_id': job_id, 'final_report': final_state['final_report']})}\n\n"
+            )
         elif final_state.get("human_decision") == "rejected":
             report_id = jobs.get_latest_report_id(job_id)
             if report_id:
                 jobs.record_review_decision(job_id, report_id, "rejected", final_state.get("revision_notes"))
             jobs.update_job_status(job_id, "rejected")
-            yield f"data: {json.dumps({'type': 'rejected', 'job_id': job_id, 'human_decision': 'rejected'})}\n\n"
+            await bus.publish(
+                f"data: {json.dumps({'type': 'rejected', 'job_id': job_id, 'human_decision': 'rejected'})}\n\n"
+            )
         else:
             # No evidence at all / graph ended without reaching review —
             # same edge case smoke_test.py prints a bare report_draft for.
             jobs.update_job_status(job_id, "done")
-            yield f"data: {json.dumps({'type': 'final_report', 'job_id': job_id, 'final_report': final_state.get('report_draft')})}\n\n"
+            await bus.publish(
+                f"data: {json.dumps({'type': 'final_report', 'job_id': job_id, 'final_report': final_state.get('report_draft')})}\n\n"
+            )
 
     except Exception as exc:  # noqa: BLE001 - surface to the SSE stream instead of a bare 500 mid-stream
         logger.exception("graph run failed", extra={"job_id": job_id, "thread_id": thread_id})
@@ -174,7 +209,11 @@ async def _stream_graph(
             jobs.update_job_status(job_id, "error")
         except Exception:  # noqa: BLE001 - don't let a DB error mask the original one
             logger.exception("also failed to mark job as errored", extra={"job_id": job_id})
-        yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n"
+        await bus.publish(f"data: {json.dumps({'type': 'error', 'detail': str(exc)})}\n\n")
+
+    finally:
+        await bus.close()
+        schedule_expiry(job_id, bus)
 
 
 @router.post("/research/stream")
@@ -185,21 +224,26 @@ async def start_research(payload: StartResearchRequest, request: Request):
 
     mcp_tools = request.app.state.mcp_tools
     mcp_tools_index = tools_by_name(mcp_tools)
+    bus = create_bus(job_id)
 
-    async def _gen():
+    async def _run():
         # Async saver — see agent/checkpointer.py's module docstring for why
         # this replaced the sync PostgresSaver here (Phase 7 completeness
-        # fix). A sync `with` previously worked syntactically inside an
-        # async generator, but wasn't actually correct for an async graph.
+        # fix).
         async with get_async_checkpointer() as checkpointer:
             graph = build_graph(router=ModelRouter(), checkpointer=checkpointer, tools=mcp_tools)
             inputs = {"query": payload.query, "verification_pass": 0, "job_id": job_id}
-            async for line in _stream_graph(
-                graph, inputs, job_id=job_id, thread_id=thread_id, mcp_tools_index=mcp_tools_index
-            ):
-                yield line
+            await _run_graph(
+                graph, inputs, job_id=job_id, thread_id=thread_id, mcp_tools_index=mcp_tools_index, bus=bus
+            )
 
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+    # Background task: the graph run is NOT tied to this HTTP response's
+    # lifetime anymore. If this connection drops, the run keeps going and
+    # publishing into `bus`; a reconnect (or this same initial subscribe
+    # below) just resumes reading from it. See event_stream.py.
+    asyncio.create_task(_run())
+
+    return StreamingResponse(bus.subscribe(after_id=0), media_type="text/event-stream")
 
 
 @router.post("/research/{job_id}/review")
@@ -218,17 +262,78 @@ async def review_research(job_id: str, payload: ReviewRequest, request: Request)
     thread_id = job_id
     mcp_tools = request.app.state.mcp_tools
     mcp_tools_index = tools_by_name(mcp_tools)
+    bus = create_bus(job_id)  # fresh bus for the resume half — see create_bus's docstring
 
-    async def _gen():
+    async def _run():
         async with get_async_checkpointer() as checkpointer:
             graph = build_graph(router=ModelRouter(), checkpointer=checkpointer, tools=mcp_tools)
             resume_command = Command(resume={"action": payload.action, "notes": payload.notes})
-            async for line in _stream_graph(
-                graph, resume_command, job_id=job_id, thread_id=thread_id, mcp_tools_index=mcp_tools_index, is_resume=True
-            ):
-                yield line
+            await _run_graph(
+                graph, resume_command, job_id=job_id, thread_id=thread_id,
+                mcp_tools_index=mcp_tools_index, bus=bus, is_resume=True,
+            )
 
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+    asyncio.create_task(_run())
+
+    return StreamingResponse(bus.subscribe(after_id=0), media_type="text/event-stream")
+
+
+@router.get("/research/{job_id}/stream")
+async def reconnect_research_stream(job_id: str, request: Request):
+    """Reconnect to a job's current (or just-finished) event stream.
+
+    Send `Last-Event-ID: N` (a plain int, matching the `id: N` lines emitted
+    by event_stream.subscribe()) to resume after a disconnect instead of
+    replaying everything from the start. Omitting it replays the full
+    buffered history of whichever bus is currently registered for job_id.
+
+    If no bus is registered — either this job never streamed in this
+    process's lifetime, or its buffer already expired (see
+    event_stream.JOB_BUFFER_TTL_SECONDS) — falls back to a single synthetic
+    `{"type": "status", ...}` event built from the DB row, so the client
+    still gets *something* actionable (current status) instead of a bare
+    404 or a hung connection. A 404 is only raised if the job itself
+    doesn't exist at all.
+    """
+    try:
+        uuid.UUID(job_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="job_id must be a UUID")
+
+    last_event_id = request.headers.get("last-event-id") or request.query_params.get("last_event_id")
+    try:
+        after_id = int(last_event_id) if last_event_id else 0
+    except ValueError:
+        after_id = 0
+
+    bus = get_bus(job_id)
+    if bus is not None:
+        return StreamingResponse(bus.subscribe(after_id=after_id), media_type="text/event-stream")
+
+    job = jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="no such job")
+
+    async def _status_only():
+        yield f"data: {json.dumps({'type': 'status', 'job_id': job_id, 'status': job.status})}\n\n"
+
+    return StreamingResponse(_status_only(), media_type="text/event-stream")
+
+@router.get("/research", response_model=JobListResponse)
+async def list_research_jobs(limit: int = 50):
+    rows = jobs.list_jobs(limit=limit)
+    return JobListResponse(
+        jobs=[
+            JobListItem(
+                job_id=str(row.id),
+                status=row.status,
+                query=row.query,
+                created_at=row.created_at.isoformat(),
+                updated_at=row.updated_at.isoformat(),
+            )
+            for row in rows
+        ]
+    )
 
 
 @router.get("/research/{job_id}", response_model=JobStatusResponse)

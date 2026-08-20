@@ -21,6 +21,29 @@ from app.db.session import get_session
 
 logger = logging.getLogger("api.jobs")
 
+def list_jobs(limit: int = 50) -> list[_JobRef]:
+    """Most recent jobs first, for the job-history list page. `limit` is
+    capped defensively at 200 so a frontend bug can't ask for the whole
+    table."""
+    capped_limit = max(1, min(limit, 200))
+    with get_session() as session:
+        stmt = (
+            select(ResearchJob)
+            .order_by(ResearchJob.created_at.desc())
+            .limit(capped_limit)
+        )
+        rows = session.execute(stmt).scalars().all()
+        return [
+            _JobRef(
+                id=row.id,
+                status=row.status,
+                query=row.query,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+            )
+            for row in rows
+        ]
+
 
 def create_job(query: str) -> ResearchJob:
     with get_session() as session:
@@ -118,32 +141,66 @@ def persist_claims_and_evidence(job_id: str, claims: list, evidence: list) -> No
     single call so Evidence rows can point at the right Claim row via a real
     foreign key.
 
-    Known limitation, inherited from agent/CLAUDE.md's own flagged gap:
-    "Claims re-extracted on a retry pass duplicate earlier claims (`claims`
-    uses an additive reducer, no dedup)." This function does not dedup
-    either — call it once per job (api/routes.py calls it only at the first
-    `awaiting_review` interrupt, not again on subsequent /review calls) to
-    avoid writing duplicate Claim/Evidence rows for the same job. If a
-    "revise" loop produces genuinely new claims on a second pass, those
-    won't be persisted here — flagging rather than silently
-    double-inserting the first pass's claims alongside them.
+    DEDUP (fixed — previously this was only ever called once per job, on the
+    first interrupt; api/routes.py now calls it on every interrupt including
+    "revise" resumes, so it has to be safe to call more than once for the
+    same job):
+    - Before inserting, load the set of Claim.text already persisted for
+      this job. A claim whose text already exists is treated as "already
+      persisted" — its existing db id is reused for external_to_db_id
+      rather than inserting a duplicate row.
+    - Evidence is only inserted for claims that are NEWLY inserted in THIS
+      call. Evidence for a claim that already existed from an earlier call
+      is skipped. Tradeoff, stated plainly rather than hidden: if a "revise"
+      pass produces genuinely new/updated Evidence for an already-persisted
+      claim (same claim text, re-verified), that updated evidence is NOT
+      persisted — there's no evidence-level uniqueness key (e.g.
+      source+quote) to distinguish "same evidence, unchanged" from "new
+      verification pass, same claim" without guessing. This trades "some
+      re-verification evidence might not be persisted" for "no duplicate
+      rows" — the safer failure mode of the two. Revisit if you add an
+      evidence uniqueness key.
+    - Matching is by exact Claim.text string. A claim reworded even slightly
+      between passes will be treated as new (not a duplicate) — acceptable
+      since claim extraction wording is fairly stable pass-to-pass in
+      practice, but not a guarantee.
     """
     with get_session() as session:
+        existing_rows = session.execute(
+            select(Claim.id, Claim.text).where(Claim.job_id == uuid.UUID(job_id))
+        ).all()
+        existing_text_to_id: dict[str, uuid.UUID] = {text: cid for cid, text in existing_rows}
+
         external_to_db_id: dict[str, uuid.UUID] = {}
+        newly_inserted_external_ids: set[str] = set()
 
         for c in claims:
             external_id = _field(c, "id")
             text = _field(c, "text", "")
             if external_id in external_to_db_id:
                 continue  # defensive: shouldn't happen within one persist call, but don't double-insert if it does
+
+            if text in existing_text_to_id:
+                if external_id is not None:
+                    external_to_db_id[external_id] = existing_text_to_id[text]
+                continue  # already persisted on an earlier call — reuse its db id, don't re-insert
+
             row = Claim(job_id=uuid.UUID(job_id), text=text)
             session.add(row)
             session.flush()  # populate row.id
+            existing_text_to_id[text] = row.id
             if external_id is not None:
                 external_to_db_id[external_id] = row.id
+                newly_inserted_external_ids.add(external_id)
 
         for e in evidence:
             claim_external_id = _field(e, "claim_id")
+
+            if claim_external_id in external_to_db_id and claim_external_id not in newly_inserted_external_ids:
+                # Claim already existed before this call — skip its evidence
+                # too, per the dedup tradeoff documented above.
+                continue
+
             db_claim_id = external_to_db_id.get(claim_external_id)
             if db_claim_id is None:
                 # Evidence references a claim id we didn't see in `claims`
@@ -157,12 +214,18 @@ def persist_claims_and_evidence(job_id: str, claims: list, evidence: list) -> No
                     claim_external_id,
                     job_id,
                 )
-                fallback = Claim(job_id=uuid.UUID(job_id), text=_field(e, "claim", ""))
-                session.add(fallback)
-                session.flush()
-                db_claim_id = fallback.id
+                fallback_text = _field(e, "claim", "")
+                if fallback_text in existing_text_to_id:
+                    db_claim_id = existing_text_to_id[fallback_text]
+                else:
+                    fallback = Claim(job_id=uuid.UUID(job_id), text=fallback_text)
+                    session.add(fallback)
+                    session.flush()
+                    db_claim_id = fallback.id
+                    existing_text_to_id[fallback_text] = db_claim_id
                 if claim_external_id is not None:
                     external_to_db_id[claim_external_id] = db_claim_id
+                    newly_inserted_external_ids.add(claim_external_id)
 
             session.add(
                 Evidence(

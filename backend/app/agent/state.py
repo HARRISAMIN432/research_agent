@@ -43,3 +43,9 @@ class ResearchState(TypedDict, total=False):
     # observability
     model_used: str | None
     errors: Annotated[list[str], operator.add]
+    # Per-node wall-clock duration in ms, keyed by node name — populated by
+    # graph.py's _with_timing() wrapper, not inferred from stream-chunk gaps
+    # (which, for the fan-out step, used to report the max of two concurrent
+    # nodes as if it were either one's individual duration). See
+    # api/routes.py for the consumer side.
+    node_durations: Annotated[dict[str, float], operator.or_]

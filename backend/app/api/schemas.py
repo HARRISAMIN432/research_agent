@@ -30,6 +30,17 @@ class JobStatusResponse(BaseModel):
     query: str
     created_at: str
     updated_at: str
+    
+class JobListItem(BaseModel):
+    job_id: str
+    status: str
+    query: str
+    created_at: str
+    updated_at: str
+ 
+ 
+class JobListResponse(BaseModel):
+    jobs: list[JobListItem]
 
 
 class ErrorResponse(BaseModel):

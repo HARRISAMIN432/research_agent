@@ -15,6 +15,7 @@ python-dotenv
 httpx
 trafilatura
 duckduckgo-search
+ddgs
 tavily-python
 langgraph-checkpoint-postgres
 mcp

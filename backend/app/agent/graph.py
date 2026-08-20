@@ -26,7 +26,9 @@ them in for agent/tools/* and rag/retriever.py — see that file's docstring
 for exactly what gets replaced. build_graph() takes an optional
 tools_provider so the swap doesn't require editing this file.
 """
+import asyncio
 import logging
+import time
 
 from langgraph.graph import END, StateGraph
 
@@ -42,6 +44,41 @@ from app.agent.state import ResearchState
 logger = logging.getLogger("agent.graph")
 
 MAX_VERIFICATION_PASSES = 2  # cap re-research loops so a stubborn low-confidence claim can't loop forever
+
+
+def _with_timing(name: str, fn):
+    """Wrap a node function (sync or async) so its OWN partial state update
+    carries its wall-clock duration in state['node_durations'][name].
+
+    Fixes the flagged limitation that api/routes.py's duration_ms was
+    measured as the gap between consecutive graph.astream() chunks — for
+    the planner's fan-out step (web_researcher + knowledge_retriever running
+    concurrently), that gap is the max of both nodes' real durations, not
+    either one's individual time. Timing the node itself, at the point it
+    actually runs, is correct regardless of how LangGraph batches updates
+    into streamed chunks.
+
+    gather_more_evidence_node is timed as one unit here (it internally runs
+    web_researcher_node + knowledge_retriever_node sequentially) — it isn't
+    unwrapped into two separate timings since it's one logical retry-pass
+    node, not the original fan-out.
+    """
+    if asyncio.iscoroutinefunction(fn):
+        async def wrapped(state):
+            start = time.monotonic()
+            result = await fn(state)
+            result = dict(result)
+            result["node_durations"] = {name: (time.monotonic() - start) * 1000}
+            return result
+        return wrapped
+
+    def wrapped(state):
+        start = time.monotonic()
+        result = fn(state)
+        result = dict(result)
+        result["node_durations"] = {name: (time.monotonic() - start) * 1000}
+        return result
+    return wrapped
 
 
 async def gather_more_evidence_node(state: ResearchState, tools: list | None = None) -> dict:
@@ -140,13 +177,13 @@ def build_graph(router: ModelRouter | None = None, checkpointer=None, tools: lis
 
     graph = StateGraph(ResearchState)
 
-    graph.add_node("planner", lambda state: planner_node(state, router))
-    graph.add_node("web_researcher", web_researcher_node)
-    graph.add_node("knowledge_retriever", _knowledge_retriever)
-    graph.add_node("evidence_verifier", lambda state: evidence_verifier_node(state, router))
-    graph.add_node("report_generator", lambda state: report_generator_node(state, router))
-    graph.add_node("human_review", human_review_node)
-    graph.add_node("gather_more_evidence", _gather_more_evidence)
+    graph.add_node("planner", _with_timing("planner", lambda state: planner_node(state, router)))
+    graph.add_node("web_researcher", _with_timing("web_researcher", web_researcher_node))
+    graph.add_node("knowledge_retriever", _with_timing("knowledge_retriever", _knowledge_retriever))
+    graph.add_node("evidence_verifier", _with_timing("evidence_verifier", lambda state: evidence_verifier_node(state, router)))
+    graph.add_node("report_generator", _with_timing("report_generator", lambda state: report_generator_node(state, router)))
+    graph.add_node("human_review", _with_timing("human_review", human_review_node))
+    graph.add_node("gather_more_evidence", _with_timing("gather_more_evidence", _gather_more_evidence))
 
     graph.set_entry_point("planner")
 

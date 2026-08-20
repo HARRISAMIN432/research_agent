@@ -3,6 +3,8 @@ Relational (non-vector) persistence for the MCP server: findings, reports,
 and source metadata lookups. Vector search stays in vector_store.py — this
 file never touches Chunk/embedding columns directly.
 """
+import uuid
+
 from sqlalchemy import select
 
 from app.db.models import Document, Report, ResearchFinding, ResearchJob
@@ -11,12 +13,12 @@ from app.db.session import get_session
 
 def save_research(job_id: str, subtask_id: str, source: str, content: str, title: str = "") -> str:
     with get_session() as session:
-        job = session.get(ResearchJob, job_id)
+        job = session.get(ResearchJob, uuid.UUID(job_id))
         if job is None:
             raise ValueError(f"No ResearchJob with id {job_id}")
 
         finding = ResearchFinding(
-            job_id=job_id, subtask_id=subtask_id, source=source, title=title, content=content
+            job_id=job.id, subtask_id=subtask_id, source=source, title=title, content=content
         )
         session.add(finding)
         session.flush()
@@ -25,16 +27,16 @@ def save_research(job_id: str, subtask_id: str, source: str, content: str, title
 
 def create_report(job_id: str, content: str, is_final: bool = False) -> tuple[str, int]:
     with get_session() as session:
-        job = session.get(ResearchJob, job_id)
+        job = session.get(ResearchJob, uuid.UUID(job_id))
         if job is None:
             raise ValueError(f"No ResearchJob with id {job_id}")
 
         existing_versions = session.execute(
-            select(Report.version).where(Report.job_id == job_id)
+            select(Report.version).where(Report.job_id == job.id)
         ).scalars().all()
         next_version = (max(existing_versions) + 1) if existing_versions else 1
 
-        report = Report(job_id=job_id, version=next_version, content=content, is_final=is_final)
+        report = Report(job_id=job.id, version=next_version, content=content, is_final=is_final)
         session.add(report)
         session.flush()
         return str(report.id), next_version
