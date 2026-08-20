@@ -1,0 +1,110 @@
+@import "tailwindcss";
+
+:root {
+  --ink: #14161a;
+  --ink-raised: #1b1e24;
+  --ink-line: #2b2f38;
+  --paper: #ede7da;
+  --paper-dim: #b7b0a0;
+  --verify-green: #6fa98a;
+  --verify-amber: #d98e4a;
+  --verify-red: #c2554a;
+  --thread: #8b8272;
+
+  /* System-stack fallbacks so the app renders correctly with no network
+     access to Google Fonts (e.g. offline dev, sandboxed CI). To use the
+     intended typefaces, install them via next/font/google in layout.tsx:
+     Source Serif 4 (display), Inter (body), IBM Plex Mono (utility/data). */
+  --font-display: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+  --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --font-mono: "SF Mono", "Cascadia Code", Consolas, "IBM Plex Mono", monospace;
+}
+
+@theme inline {
+  --color-ink: var(--ink);
+  --color-ink-raised: var(--ink-raised);
+  --color-ink-line: var(--ink-line);
+  --color-paper: var(--paper);
+  --color-paper-dim: var(--paper-dim);
+  --color-verify-green: var(--verify-green);
+  --color-verify-amber: var(--verify-amber);
+  --color-verify-red: var(--verify-red);
+  --color-thread: var(--thread);
+  --font-display: var(--font-display);
+  --font-body: var(--font-body);
+  --font-mono: var(--font-mono);
+}
+
+* {
+  border-color: var(--ink-line);
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  background: var(--ink);
+  color: var(--paper);
+  font-family: var(--font-body);
+}
+
+::selection {
+  background: var(--verify-amber);
+  color: var(--ink);
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--verify-amber);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.stamp {
+  font-family: var(--font-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  border: 2px solid currentColor;
+  border-radius: 3px;
+  padding: 0.15rem 0.55rem;
+  display: inline-block;
+  transform: rotate(-3deg);
+}
+
+.thread-dot::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--thread);
+  margin-right: 0.5rem;
+  vertical-align: middle;
+}
+
+.paper-card {
+  background: var(--ink-raised);
+  border: 1px solid var(--ink-line);
+}
+
+@keyframes pulse-live {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.live-dot {
+  animation: pulse-live 1.4s ease-in-out infinite;
+}

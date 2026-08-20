@@ -1,6 +1,9 @@
+fastapi
+uvicorn[standard]
 langchain
 langchain-openai
 langchain-google-genai
+langchain-groq
 langgraph
 langchain-postgres
 sqlalchemy
