@@ -1,14 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import {
-  ApiError,
-  reconnectStreamUrl,
-  readSseStream,
-  submitReview,
-} from "@/lib/api";
+import { ApiError, API_BASE_URL, reconnectStreamUrl, readSseStream, submitReview } from "@/lib/api";
+import { generateClientPdf } from "@/lib/pdf";
 import { StatusStamp } from "@/components/StatusStamp";
-import { downloadReportAsPdf } from "@/lib/pdf";
 import type {
   JobStatus,
   LowConfidenceClaim,
@@ -417,17 +412,8 @@ function FinalReport({
       <div className="flex items-center justify-between gap-4">
         <p className="stamp text-[11px] text-verify-green">final report</p>
         <button
-          onClick={() =>
-            downloadReportAsPdf({
-              title: "Research Report",
-              query,
-              content: text,
-              jobId,
-              totalClaims,
-              status: status,
-            })
-          }
-          className="font-mono text-[11px] uppercase tracking-[0.14em] text-paper-dim hover:text-verify-amber transition-colors"
+          onClick={() => generateClientPdf(jobId, query, status, text)}
+          className="font-mono text-[11px] cursor-pointer uppercase tracking-[0.14em] text-paper-dim hover:text-verify-amber transition-colors"
         >
           ↓ Download PDF
         </button>

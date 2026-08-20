@@ -237,3 +237,53 @@ def persist_claims_and_evidence(job_id: str, claims: list, evidence: list) -> No
                     supports_claim=_field(e, "supports_claim", False),
                 )
             )
+            
+def get_latest_report(job_id: str) -> Report | None:
+    """Like get_latest_report_id() but returns the row itself (content +
+    is_final), not just the id — the PDF endpoint needs the actual
+    markdown content to render. Detaches the fields it needs as a plain
+    object isn't necessary here since we only read scalar columns before
+    the session closes; returning the ORM row itself is fine as long as
+    the caller doesn't touch it after this function returns (it won't —
+    api/routes.py's PDF endpoint reads .content/.is_final immediately)."""
+    with get_session() as session:
+        stmt = (
+            select(Report)
+            .where(Report.job_id == uuid.UUID(job_id))
+            .order_by(Report.version.desc())
+            .limit(1)
+        )
+        report = session.execute(stmt).scalar_one_or_none()
+        if report is None:
+            return None
+        # Detach the two fields the caller needs as plain values, same
+        # DetachedInstanceError concern as elsewhere in this file.
+        content, is_final = report.content, report.is_final
+        report_copy = Report(content=content, is_final=is_final, job_id=report.job_id, version=report.version)
+        return report_copy
+ 
+ 
+def get_evidence_for_job(job_id: str) -> list[Evidence]:
+    """All persisted Evidence rows for a job, for the PDF export's chart
+    (see api/pdf_export.py::build_evidence_chart). Detaches confidence/
+    supports_claim as plain values via a lightweight copy, same pattern as
+    get_latest_report above — avoids DetachedInstanceError on access after
+    the session closes."""
+    with get_session() as session:
+        stmt = (
+            select(Evidence)
+            .join(Claim, Evidence.claim_id == Claim.id)
+            .where(Claim.job_id == uuid.UUID(job_id))
+        )
+        rows = session.execute(stmt).scalars().all()
+        return [
+            Evidence(
+                claim_id=row.claim_id,
+                source=row.source,
+                quote=row.quote,
+                confidence=row.confidence,
+                supports_claim=row.supports_claim,
+            )
+            for row in rows
+        ]
+ 

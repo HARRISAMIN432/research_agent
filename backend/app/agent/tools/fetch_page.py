@@ -8,7 +8,7 @@ import httpx
 logger = logging.getLogger("agent.tools.fetch_page")
 
 MAX_BYTES = 2_000_000
-TIMEOUT_SECONDS = 10
+TIMEOUT_SECONDS = 4
 USER_AGENT = "research-verify-agent/0.1 (+portfolio project)"
 
 HTML_CONTENT_TYPES = ("text/html", "application/xhtml+xml")

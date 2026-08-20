@@ -9,7 +9,7 @@ behavior and model-usage logging stay consistent everywhere.
 import logging
 import time
 from typing import Any, Optional
-from itertools import cycle
+from threading import Lock
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import BaseMessage
@@ -21,69 +21,47 @@ from app.config import settings
 
 logger = logging.getLogger("model_router")
 
+# Import your working key manager
+from app.agent.key_manager import SequentialKeyManager
+
+# Global key managers (persist across calls)
+_groq_key_manager: Optional[SequentialKeyManager] = None
+_google_key_manager: Optional[SequentialKeyManager] = None
+_throttle_lock = Lock()
+
+# Per-key throttling (not global)
+_last_groq_call_at_by_key: dict[str, float] = {}
 MIN_GROQ_INTERVAL_SECONDS = 4.0
-_last_groq_call_at: float = 0.0
 
 
-def _throttle_groq() -> None:
-    global _last_groq_call_at
-    elapsed = time.monotonic() - _last_groq_call_at
-    if elapsed < MIN_GROQ_INTERVAL_SECONDS:
-        wait = MIN_GROQ_INTERVAL_SECONDS - elapsed
-        logger.debug("Throttling Groq call for %.1fs to stay under rate limit", wait)
+def _get_groq_manager() -> SequentialKeyManager:
+    """Initialize or return the Groq key manager."""
+    global _groq_key_manager
+    if _groq_key_manager is None:
+        _groq_key_manager = SequentialKeyManager(settings.groq_api_keys)
+        logger.info(f"Groq key manager initialized with {len(_groq_key_manager.keys)} keys")
+    return _groq_key_manager
+
+
+def _get_google_manager() -> SequentialKeyManager:
+    """Initialize or return the Google key manager."""
+    global _google_key_manager
+    if _google_key_manager is None:
+        _google_key_manager = SequentialKeyManager(settings.google_api_keys)
+        logger.info(f"Google key manager initialized with {len(_google_key_manager.keys)} keys")
+    return _google_key_manager
+
+
+def _throttle_groq(api_key: str) -> None:
+    """Throttle Groq calls per-key (4 second cooldown per key)."""
+    with _throttle_lock:
+        last_call = _last_groq_call_at_by_key.get(api_key, 0.0)
+        elapsed = time.monotonic() - last_call
+        wait = MIN_GROQ_INTERVAL_SECONDS - elapsed if elapsed < MIN_GROQ_INTERVAL_SECONDS else 0.0
+        _last_groq_call_at_by_key[api_key] = time.monotonic() + wait
+    if wait > 0:
+        logger.debug("Throttling Groq key ...%s for %.1fs", api_key[-4:], wait)
         time.sleep(wait)
-    _last_groq_call_at = time.monotonic()
-
-
-class KeyManager:
-    """Manages multiple API keys, using one key until it's exhausted."""
-    
-    def __init__(self, keys: list[str], key_type: str):
-        """
-        Args:
-            keys: List of API keys
-            key_type: "groq" or "google" for logging purposes
-        """
-        self.keys = keys
-        self.key_type = key_type
-        self.current_key_index = 0
-        self.key_failures = {i: 0 for i in range(len(keys))}
-        self.MAX_FAILURES = 3  # Mark key as exhausted after this many failures
-        self.key_exhausted = [False] * len(keys)
-        
-    def get_next_key(self) -> Optional[str]:
-        """Get the next available key that isn't exhausted."""
-        # Try keys starting from current index
-        for i in range(len(self.keys)):
-            idx = (self.current_key_index + i) % len(self.keys)
-            if not self.key_exhausted[idx]:
-                self.current_key_index = idx
-                return self.keys[idx]
-        return None
-    
-    def mark_failure(self, key_index: int):
-        """Mark a key as failed. If it fails too many times, mark as exhausted."""
-        self.key_failures[key_index] += 1
-        if self.key_failures[key_index] >= self.MAX_FAILURES:
-            self.key_exhausted[key_index] = True
-            logger.warning(
-                "%s key %d exhausted after %d failures",
-                self.key_type,
-                key_index + 1,
-                self.MAX_FAILURES
-            )
-    
-    def mark_success(self, key_index: int):
-        """Reset failure count on successful use."""
-        self.key_failures[key_index] = 0
-        
-    def has_available_keys(self) -> bool:
-        """Check if any keys are still available."""
-        return any(not exhausted for exhausted in self.key_exhausted)
-    
-    def get_active_key_count(self) -> int:
-        """Get number of active (non-exhausted) keys."""
-        return sum(1 for exhausted in self.key_exhausted if not exhausted)
 
 
 class ModelRouter:
@@ -92,15 +70,9 @@ class ModelRouter:
         primary: BaseChatModel | None = None,
         fallback: BaseChatModel | None = None,
     ):
-        # Initialize key managers
-        self.groq_key_manager = KeyManager(
-            keys=settings.groq_api_keys,  # Expect list of 4 keys
-            key_type="groq"
-        )
-        self.google_key_manager = KeyManager(
-            keys=settings.google_api_keys,  # Expect list of 4 keys
-            key_type="google"
-        )
+        # Get key managers (singleton, persist across calls)
+        self.groq_key_manager = _get_groq_manager()
+        self.google_key_manager = _get_google_manager()
         
         # Initialize with first available keys
         self.groq = self._create_groq_model()
@@ -119,19 +91,27 @@ class ModelRouter:
         ]
 
         self.last_model_used: str | None = None
-        self.current_key_index = {"groq": 0, "google": 0}
+        
+    def _get_current_groq_key(self) -> Optional[str]:
+        """Get the current Groq API key from the manager."""
+        return self.groq_key_manager.get_current_key()
+    
+    def _get_current_google_key(self) -> Optional[str]:
+        """Get the current Google API key from the manager."""
+        return self.google_key_manager.get_current_key()
         
     def _create_groq_model(self) -> ChatGroq:
         """Create Groq model with current key."""
-        key = self.groq_key_manager.get_next_key()
+        key = self.groq_key_manager.get_current_key()
         if not key:
-            logger.error("No available Groq keys left")
+            logger.warning("No available Groq keys left")
             # Return a dummy model that will fail fast
             return ChatGroq(
                 model=settings.groq_model,
                 api_key="invalid_key",
                 temperature=0,
             )
+        logger.info(f"Using Groq key: {self.groq_key_manager.current_key_short} (remaining: {self.groq_key_manager.remaining_keys})")
         return ChatGroq(
             model=settings.groq_model,
             api_key=key,
@@ -141,15 +121,16 @@ class ModelRouter:
     
     def _create_google_model(self) -> ChatGoogleGenerativeAI:
         """Create Google model with current key."""
-        key = self.google_key_manager.get_next_key()
+        key = self.google_key_manager.get_current_key()
         if not key:
-            logger.error("No available Google keys left")
+            logger.warning("No available Google keys left")
             # Return a dummy model that will fail fast
             return ChatGoogleGenerativeAI(
                 model=settings.gemini_model,
                 google_api_key="invalid_key",
                 temperature=0,
             )
+        logger.info(f"Using Google key: {self.google_key_manager.current_key_short} (remaining: {self.google_key_manager.remaining_keys})")
         return ChatGoogleGenerativeAI(
             model=settings.gemini_model,
             google_api_key=key,
@@ -159,12 +140,14 @@ class ModelRouter:
     
     def _rotate_groq_key(self):
         """Rotate to the next available Groq key."""
+        self.groq_key_manager.mark_current_key_failed()
         self.groq = self._create_groq_model()
         # Update the models list
         self.models[0] = ("groq", self.groq)
         
     def _rotate_google_key(self):
         """Rotate to the next available Google key."""
+        self.google_key_manager.mark_current_key_failed()
         self.gemini = self._create_google_model()
         # Update the models list
         self.models[1] = ("gemini", self.gemini)
@@ -174,52 +157,45 @@ class ModelRouter:
 
         for model_name, model in self.models:
             if model_name == "groq":
-                _throttle_groq()
+                # Get current key for throttling
+                current_key = self._get_current_groq_key()
+                if current_key:
+                    _throttle_groq(current_key)
                 
             try:
                 result = model.invoke(messages, **kwargs)
                 
-                # Mark success for the key used
+                # On success, log which key was used
                 if model_name == "groq":
-                    self.groq_key_manager.mark_success(
-                        self.groq_key_manager.current_key_index
+                    logger.info(
+                        f"Groq call succeeded with key: {self.groq_key_manager.current_key_short}"
                     )
                 elif model_name == "gemini":
-                    self.google_key_manager.mark_success(
-                        self.google_key_manager.current_key_index
+                    logger.info(
+                        f"Gemini call succeeded with key: {self.google_key_manager.current_key_short}"
                     )
 
                 self.last_model_used = model_name
-                logger.info("LLM call succeeded using %s", model_name)
                 return result
 
             except Exception as e:  # noqa: BLE001
                 last_error = e
                 
-                # Mark failure and handle key rotation
+                # Mark failure and rotate to next key
                 if model_name == "groq":
-                    self.groq_key_manager.mark_failure(
-                        self.groq_key_manager.current_key_index
+                    logger.warning(
+                        f"Groq key {self.groq_key_manager.current_key_short} failed: {e}"
                     )
-                    # Try to rotate to next Groq key
-                    if self.groq_key_manager.has_available_keys():
-                        self._rotate_groq_key()
-                        logger.info("Rotated to next Groq key")
-                    else:
-                        logger.warning("No more Groq keys available")
+                    self._rotate_groq_key()
                         
                 elif model_name == "gemini":
-                    self.google_key_manager.mark_failure(
-                        self.google_key_manager.current_key_index
+                    logger.warning(
+                        f"Google key {self.google_key_manager.current_key_short} failed: {e}"
                     )
-                    if self.google_key_manager.has_available_keys():
-                        self._rotate_google_key()
-                        logger.info("Rotated to next Google key")
-                    else:
-                        logger.warning("No more Google keys available")
+                    self._rotate_google_key()
 
                 logger.warning(
-                    "Model %s failed (%s), trying next model",
+                    "Model %s failed (%s), trying next model/key",
                     model_name,
                     type(e).__name__,
                 )
@@ -261,59 +237,63 @@ class StructuredModelRouter:
         self._models = models
         self._router = router
 
+    def _get_current_groq_key(self) -> Optional[str]:
+        """Get the current Groq API key being used."""
+        return self._router.groq_key_manager.get_current_key()
+
     def invoke(self, messages: list[BaseMessage], **kwargs: Any):
         last_error: Exception | None = None
 
         for model_name, model in self._models:
             if model_name == "groq":
-                _throttle_groq()
+                # Get current key for throttling
+                current_key = self._get_current_groq_key()
+                if current_key:
+                    _throttle_groq(current_key)
+                    
             try:
                 result = model.invoke(messages, **kwargs)
                 
-                # Mark success for the key used
+                # On success, log which key was used
                 if model_name == "groq":
-                    self._router.groq_key_manager.mark_success(
-                        self._router.groq_key_manager.current_key_index
+                    logger.info(
+                        f"Structured Groq call succeeded with key: {self._router.groq_key_manager.current_key_short}"
                     )
                 elif model_name == "gemini":
-                    self._router.google_key_manager.mark_success(
-                        self._router.google_key_manager.current_key_index
+                    logger.info(
+                        f"Structured Gemini call succeeded with key: {self._router.google_key_manager.current_key_short}"
                     )
 
                 self._router.last_model_used = model_name
-                logger.info(
-                    "Structured LLM call succeeded using %s",
-                    model_name,
-                )
                 return result
 
             except Exception as e:  # noqa: BLE001
                 last_error = e
                 
-                # Mark failure and handle key rotation
+                # Mark failure and rotate to next key
                 if model_name == "groq":
-                    self._router.groq_key_manager.mark_failure(
-                        self._router.groq_key_manager.current_key_index
+                    logger.warning(
+                        f"Structured Groq key {self._router.groq_key_manager.current_key_short} failed: {e}"
                     )
-                    if self._router.groq_key_manager.has_available_keys():
-                        self._router._rotate_groq_key()
-                        # Update structured models
+                    self._router._rotate_groq_key()
+                    # Update structured models
+                    if self._router.groq_key_manager.has_keys:
                         self._models[0] = ("groq", self._router.groq.with_structured_output(
                             self._models[0][1].schema, **kwargs
                         ))
                         
                 elif model_name == "gemini":
-                    self._router.google_key_manager.mark_failure(
-                        self._router.google_key_manager.current_key_index
+                    logger.warning(
+                        f"Structured Google key {self._router.google_key_manager.current_key_short} failed: {e}"
                     )
-                    if self._router.google_key_manager.has_available_keys():
-                        self._router._rotate_google_key()
+                    self._router._rotate_google_key()
+                    if self._router.google_key_manager.has_keys:
                         self._models[1] = ("gemini", self._router.gemini.with_structured_output(
                             self._models[1][1].schema, **kwargs
                         ))
 
                 logger.warning(
-                    "Structured model %s failed (%s), trying next model",
+                    "Structured model %s failed (%s), trying next model/key",
                     model_name,
                     type(e).__name__,
                 )

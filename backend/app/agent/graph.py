@@ -102,8 +102,11 @@ async def gather_more_evidence_node(state: ResearchState, tools: list | None = N
     parallel) — only the retry path is collapsed, so first-pass behavior and
     performance are unchanged.
     """
-    web_update = web_researcher_node(state)
-    kb_update = await knowledge_retriever_node(state, tools=tools)
+    # Run both researcher branches concurrently to optimize retry path execution time
+    web_task = asyncio.to_thread(web_researcher_node, state)
+    kb_task = knowledge_retriever_node(state, tools=tools)
+
+    web_update, kb_update = await asyncio.gather(web_task, kb_task)
 
     merged: dict = {}
     for update in (web_update, kb_update):
@@ -113,7 +116,7 @@ async def gather_more_evidence_node(state: ResearchState, tools: list | None = N
             else:
                 merged[key] = value
 
-    logger.info("gather_more_evidence_node: merged web_researcher + knowledge_retriever for retry pass")
+    logger.info("gather_more_evidence_node: concurrently ran and merged web_researcher + knowledge_retriever for retry pass")
     return merged
 
 

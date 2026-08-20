@@ -1,343 +1,231 @@
 import { jsPDF } from "jspdf";
 
 /**
- * Client-side PDF export for the final report. There is no backend PDF
- * endpoint (api/routes.py only ever emits report text over SSE — see
- * jobs.py / mcp_tools.py), so this renders entirely in the browser.
- *
- * The report content coming out of an LLM report-generator node is
- * typically markdown (#/## headings, **bold**, -/* / numbered lists), so
- * this does a small markdown-aware layout pass instead of dumping raw
- * text — headings get real heading treatment, bullets get real bullets,
- * bold spans render bold. It intentionally does NOT try to be a full
- * markdown renderer (no tables, links, code blocks, nested lists) — that
- * covers the shapes a report_generator prompt realistically produces.
+ * Generates a professional PDF entirely in the client using jsPDF.
+ * Implements blue headings (#1e3a8a, #2563eb) and clean margins/layout.
  */
-
-const MARGIN = 54; // pt
-const CONTENT_TOP = 92; // below the running header
-const CONTENT_BOTTOM = 60; // above the running footer
-const BODY_SIZE = 10.5;
-const BODY_LEADING = 15;
-
-const INK = [20, 22, 26] as const;
-const INK_DIM = [110, 108, 100] as const;
-const ACCENT = [111, 121, 92] as const; // muted verification-green, print-safe
-const RULE = [205, 200, 188] as const;
-
-type Block =
-  | { kind: "h1" | "h2" | "h3"; text: string }
-  | { kind: "bullet"; text: string }
-  | { kind: "number"; index: number; text: string }
-  | { kind: "para"; text: string }
-  | { kind: "rule" };
-
-function parseMarkdownish(content: string): Block[] {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  const blocks: Block[] = [];
-  let paraBuf: string[] = [];
-  let numberIndex = 1;
-
-  function flushPara() {
-    if (paraBuf.length) {
-      blocks.push({ kind: "para", text: paraBuf.join(" ").trim() });
-      paraBuf = [];
-    }
-  }
-
-  for (const raw of lines) {
-    const line = raw.trimEnd();
-    const trimmed = line.trim();
-
-    if (trimmed === "") {
-      flushPara();
-      continue;
-    }
-    if (/^---+$/.test(trimmed) || /^\*\*\*+$/.test(trimmed)) {
-      flushPara();
-      blocks.push({ kind: "rule" });
-      continue;
-    }
-    const h3 = trimmed.match(/^###\s+(.*)/);
-    const h2 = trimmed.match(/^##\s+(.*)/);
-    const h1 = trimmed.match(/^#\s+(.*)/);
-    if (h3) {
-      flushPara();
-      blocks.push({ kind: "h3", text: h3[1] });
-      numberIndex = 1;
-      continue;
-    }
-    if (h2) {
-      flushPara();
-      blocks.push({ kind: "h2", text: h2[1] });
-      numberIndex = 1;
-      continue;
-    }
-    if (h1) {
-      flushPara();
-      blocks.push({ kind: "h1", text: h1[1] });
-      numberIndex = 1;
-      continue;
-    }
-    const bullet = trimmed.match(/^[-*•]\s+(.*)/);
-    if (bullet) {
-      flushPara();
-      blocks.push({ kind: "bullet", text: bullet[1] });
-      continue;
-    }
-    const numbered = trimmed.match(/^\d+[.)]\s+(.*)/);
-    if (numbered) {
-      flushPara();
-      blocks.push({ kind: "number", index: numberIndex++, text: numbered[1] });
-      continue;
-    }
-    paraBuf.push(trimmed);
-  }
-  flushPara();
-  return blocks;
-}
-
-// Splits "text with **bold** spans" into typed runs for inline rendering.
-function splitInlineBold(text: string): { text: string; bold: boolean }[] {
-  const parts = text.split(/(\*\*[^*]+\*\*)/g).filter(Boolean);
-  return parts.map((part) => {
-    const m = part.match(/^\*\*([^*]+)\*\*$/);
-    return m ? { text: m[1], bold: true } : { text: part, bold: false };
+export function generateClientPdf(
+  jobId: string,
+  query: string,
+  status: string,
+  reportMarkdown: string
+) {
+  // A4 dimensions: 210mm x 297mm
+  const doc = new jsPDF({
+    orientation: "portrait",
+    unit: "mm",
+    format: "a4",
   });
-}
 
-export function downloadReportAsPdf(opts: {
-  title: string;
-  query: string;
-  content: string;
-  jobId: string;
-  totalClaims?: number | null;
-  status?: string;
-}) {
-  const { title, query, content, jobId, totalClaims, status } = opts;
-  const doc = new jsPDF({ unit: "pt", format: "a4" });
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const pageHeight = doc.internal.pageSize.getHeight();
-  const usableWidth = pageWidth - MARGIN * 2;
-  const generatedAt = new Date();
+  const pageWidth = 210;
+  const pageHeight = 297;
+  const marginX = 20;
+  const marginY = 25;
+  const contentWidth = pageWidth - marginX * 2; // 170mm
 
-  let y = CONTENT_TOP;
-  let pageNum = 1;
+  let currentY = 35;
 
-  function drawChrome() {
-    // Running header
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(9);
-    doc.setTextColor(...INK);
-    doc.text(title.toUpperCase(), MARGIN, 40);
+  // Professional Color Scheme
+  const primaryColor = [30, 58, 138]; // #1e3a8a - Dark Navy
+  const secondaryColor = [37, 99, 235]; // #2563eb - Royal Blue
+  const textColor = [30, 41, 59]; // #1e293b - Slate 800
+  const mutedColor = [100, 116, 139]; // #64748b - Slate 500
+  const lightBgColor = [241, 245, 249]; // #f1f5f9 - Slate 100
+
+  // Helpers
+  const setPrimary = () => doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
+  const setSecondary = () => doc.setTextColor(secondaryColor[0], secondaryColor[1], secondaryColor[2]);
+  const setMuted = () => doc.setTextColor(mutedColor[0], mutedColor[1], mutedColor[2]);
+  const setBodyText = () => doc.setTextColor(textColor[0], textColor[1], textColor[2]);
+
+  const drawHeaderFooter = (pageNumber: number, totalPages: number) => {
+    // Header (skip on page 1 if it's the cover page)
+    if (pageNumber > 1) {
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8);
+      doc.setTextColor(mutedColor[0], mutedColor[1], mutedColor[2]);
+      doc.text("Research & Evidence-Verification Report", marginX, 15);
+      doc.setDrawColor(226, 232, 240); // light gray line
+      doc.setLineWidth(0.2);
+      doc.line(marginX, 17, pageWidth - marginX, 17);
+    }
+
+    // Footer
+    doc.setDrawColor(226, 232, 240);
+    doc.setLineWidth(0.2);
+    doc.line(marginX, pageHeight - 15, pageWidth - marginX, pageHeight - 15);
+
     doc.setFont("helvetica", "normal");
-    doc.setTextColor(...INK_DIM);
-    doc.text(`Case ${jobId.slice(0, 8)}`, pageWidth - MARGIN, 40, { align: "right" });
-    doc.setDrawColor(...RULE);
-    doc.setLineWidth(0.75);
-    doc.line(MARGIN, 50, pageWidth - MARGIN, 50);
-
-    // Running footer
     doc.setFontSize(8);
-    doc.setTextColor(...INK_DIM);
-    doc.text(
-      `Generated ${generatedAt.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}`,
-      MARGIN,
-      pageHeight - 36
-    );
-    doc.text(`Page ${pageNum}`, pageWidth - MARGIN, pageHeight - 36, { align: "right" });
-    doc.setDrawColor(...RULE);
-    doc.line(MARGIN, pageHeight - 46, pageWidth - MARGIN, pageHeight - 46);
-  }
+    doc.setTextColor(mutedColor[0], mutedColor[1], mutedColor[2]);
+    const dateStr = new Date().toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+    doc.text(`Generated: ${dateStr}`, marginX, pageHeight - 10);
+    
+    const pageStr = `Page ${pageNumber} of ${totalPages}`;
+    doc.text(pageStr, pageWidth - marginX - doc.getTextWidth(pageStr), pageHeight - 10);
+  };
 
-  function newPage() {
-    doc.addPage();
-    pageNum += 1;
-    y = CONTENT_TOP;
-    drawChrome();
-  }
-
-  function ensureSpace(need: number) {
-    if (y + need > pageHeight - CONTENT_BOTTOM) newPage();
-  }
-
-  // Wraps a run of {text,bold} inline spans across lines of maxWidth,
-  // rendering each line with mixed-weight segments left-to-right.
-  function renderInline(
-    runs: { text: string; bold: boolean }[],
-    x: number,
-    maxWidth: number,
-    size: number,
-    leading: number,
-    color: readonly [number, number, number] = INK
-  ) {
-    doc.setFontSize(size);
-    doc.setTextColor(...color);
-
-    // Tokenize into words while preserving bold flag per word.
-    const words: { text: string; bold: boolean }[] = [];
-    for (const run of runs) {
-      for (const w of run.text.split(/(\s+)/).filter((s) => s !== "")) {
-        if (/^\s+$/.test(w)) continue;
-        words.push({ text: w, bold: run.bold });
-      }
+  const addPageIfNeeded = (neededHeight: number) => {
+    if (currentY + neededHeight > pageHeight - marginY) {
+      doc.addPage();
+      currentY = marginY;
+      return true;
     }
+    return false;
+  };
 
-    let line: { text: string; bold: boolean }[] = [];
-    let lineWidth = 0;
-    const spaceWidth = doc.getStringUnitWidth(" ") * size;
-
-    function flushLine() {
-      if (line.length === 0) return;
-      ensureSpace(leading);
-      let cx = x;
-      for (const w of line) {
-        doc.setFont("helvetica", w.bold ? "bold" : "normal");
-        doc.text(w.text, cx, y);
-        cx += doc.getTextWidth(w.text + " ");
-      }
-      y += leading;
-      line = [];
-      lineWidth = 0;
-    }
-
-    for (const word of words) {
-      doc.setFont("helvetica", word.bold ? "bold" : "normal");
-      const w = doc.getTextWidth(word.text);
-      if (lineWidth + w > maxWidth && line.length > 0) flushLine();
-      line.push(word);
-      lineWidth += w + spaceWidth;
-    }
-    flushLine();
-  }
-
-  // --- Cover section ---
+  // --- 1. COVER PAGE / HEADER ---
+  // Eyebrow
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(22);
-  doc.setTextColor(...INK);
-  const titleLines = doc.splitTextToSize(title, usableWidth);
-  doc.text(titleLines, MARGIN, 90);
-  let coverY = 90 + titleLines.length * 26;
+  doc.setFontSize(9);
+  setSecondary();
+  doc.text("RESEARCH & EVIDENCE-VERIFICATION REPORT", marginX, currentY);
+  currentY += 8;
 
-  doc.setDrawColor(...ACCENT);
-  doc.setLineWidth(2);
-  doc.line(MARGIN, coverY + 10, MARGIN + 64, coverY + 10);
-  coverY += 34;
+  // Title
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(24);
+  setPrimary();
+  const splitTitle = doc.splitTextToSize("Research Report", contentWidth);
+  doc.text(splitTitle, marginX, currentY);
+  currentY += splitTitle.length * 10;
 
+  // Query block (Callout design with light blue background and blue border)
+  const paddedQuery = `Query: "${query}"`;
+  doc.setFont("helvetica", "italic");
+  doc.setFontSize(11);
+  setBodyText();
+  const splitQuery = doc.splitTextToSize(paddedQuery, contentWidth - 8);
+  const blockHeight = splitQuery.length * 5 + 6;
+
+  // Draw light blue background
+  doc.setFillColor(lightBgColor[0], lightBgColor[1], lightBgColor[2]);
+  doc.rect(marginX, currentY, contentWidth, blockHeight, "F");
+  // Left border
+  doc.setDrawColor(secondaryColor[0], secondaryColor[1], secondaryColor[2]);
+  doc.setLineWidth(1.2);
+  doc.line(marginX, currentY, marginX, currentY + blockHeight);
+
+  // Draw query text inside block
+  doc.text(splitQuery, marginX + 4, currentY + 5);
+  currentY += blockHeight + 8;
+
+  // Metadata Row
   doc.setFont("helvetica", "normal");
-  doc.setFontSize(10);
-  doc.setTextColor(...INK_DIM);
-  doc.text("RESEARCH QUERY", MARGIN, coverY);
-  coverY += 16;
-  doc.setFontSize(12.5);
-  doc.setTextColor(...INK);
-  const queryLines = doc.splitTextToSize(query, usableWidth);
-  doc.text(queryLines, MARGIN, coverY);
-  coverY += queryLines.length * 17 + 24;
-
-  const metaCols: [string, string][] = [
-    ["CASE ID", jobId],
-    ["GENERATED", generatedAt.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })],
-  ];
-  if (typeof totalClaims === "number") {
-    metaCols.push(["CLAIMS VERIFIED", String(totalClaims)]);
-  }
-  metaCols.push(["STATUS", status ? status.replace(/_/g, " ") : "Approved"]);
-
-  const colWidth = usableWidth / 2;
-  metaCols.forEach(([label, value], i) => {
-    const cx = MARGIN + (i % 2) * colWidth;
-    const cy = coverY + Math.floor(i / 2) * 40;
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(8.5);
-    doc.setTextColor(...INK_DIM);
-    doc.text(label, cx, cy);
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(11);
-    doc.setTextColor(...INK);
-    const valueLines = doc.splitTextToSize(value, colWidth - 20);
-    doc.text(valueLines, cx, cy + 15);
+  doc.setFontSize(9);
+  setMuted();
+  const dateText = new Date().toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
   });
-  coverY += Math.ceil(metaCols.length / 2) * 40 + 20;
+  doc.text(`Case ID: ${jobId.slice(0, 8)}   |   Status: ${status.replace("_", " ").toUpperCase()}   |   Date: ${dateText}`, marginX, currentY);
+  currentY += 12;
 
-  doc.setDrawColor(...RULE);
-  doc.setLineWidth(0.75);
-  doc.line(MARGIN, coverY, pageWidth - MARGIN, coverY);
+  // Horizontal divider
+  doc.setDrawColor(secondaryColor[0], secondaryColor[1], secondaryColor[2]);
+  doc.setLineWidth(0.5);
+  doc.line(marginX, currentY, pageWidth - marginX, currentY);
+  currentY += 12;
 
-  // Body starts on its own page so the cover reads cleanly.
-  newPage();
+  // --- 2. REPORT BODY PARSING ---
+  const lines = reportMarkdown.split("\n");
+  
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) {
+      currentY += 4; // empty line spacing
+      continue;
+    }
 
-  // --- Body ---
-  const blocks = parseMarkdownish(content);
-  for (const block of blocks) {
-    switch (block.kind) {
-      case "h1": {
-        ensureSpace(30);
-        y += 6;
-        renderInline(splitInlineBold(block.text), MARGIN, usableWidth, 15, 19);
-        doc.setDrawColor(...ACCENT);
-        doc.setLineWidth(1.5);
-        doc.line(MARGIN, y + 2, MARGIN + 28, y + 2);
-        y += 14;
-        break;
-      }
-      case "h2": {
-        ensureSpace(26);
-        y += 4;
-        renderInline(splitInlineBold(block.text), MARGIN, usableWidth, 13, 17);
-        y += 6;
-        break;
-      }
-      case "h3": {
-        ensureSpace(22);
-        y += 2;
-        renderInline(splitInlineBold(block.text), MARGIN, usableWidth, 11.5, 16);
-        y += 4;
-        break;
-      }
-      case "bullet": {
-        ensureSpace(BODY_LEADING);
-        doc.setFillColor(...ACCENT);
-        doc.circle(MARGIN + 4, y - 3.2, 1.6, "F");
-        renderInline(
-          splitInlineBold(block.text),
-          MARGIN + 14,
-          usableWidth - 14,
-          BODY_SIZE,
-          BODY_LEADING
-        );
-        break;
-      }
-      case "number": {
-        ensureSpace(BODY_LEADING);
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(BODY_SIZE);
-        doc.setTextColor(...ACCENT);
-        doc.text(`${block.index}.`, MARGIN, y);
-        renderInline(
-          splitInlineBold(block.text),
-          MARGIN + 18,
-          usableWidth - 18,
-          BODY_SIZE,
-          BODY_LEADING
-        );
-        break;
-      }
-      case "rule": {
-        ensureSpace(20);
-        doc.setDrawColor(...RULE);
-        doc.setLineWidth(0.75);
-        doc.line(MARGIN, y, pageWidth - MARGIN, y);
-        y += 16;
-        break;
-      }
-      case "para": {
-        renderInline(splitInlineBold(block.text), MARGIN, usableWidth, BODY_SIZE, BODY_LEADING);
-        y += 6;
-        break;
-      }
+    // Heading 1 (# Title)
+    if (line.startsWith("# ")) {
+      const text = line.substring(2);
+      addPageIfNeeded(18);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(18);
+      setPrimary();
+      
+      const splitText = doc.splitTextToSize(text, contentWidth);
+      doc.text(splitText, marginX, currentY);
+      currentY += splitText.length * 7 + 4;
+      
+      // Bottom border for H1
+      doc.setDrawColor(secondaryColor[0], secondaryColor[1], secondaryColor[2]);
+      doc.setLineWidth(0.4);
+      doc.line(marginX, currentY - 2, pageWidth - marginX, currentY - 2);
+      currentY += 4;
+    }
+    // Heading 2 (## Section)
+    else if (line.startsWith("## ")) {
+      const text = line.substring(3);
+      addPageIfNeeded(14);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(14);
+      setPrimary();
+      
+      const splitText = doc.splitTextToSize(text, contentWidth);
+      doc.text(splitText, marginX, currentY);
+      currentY += splitText.length * 6 + 4;
+    }
+    // Heading 3 (### Subsection)
+    else if (line.startsWith("### ")) {
+      const text = line.substring(4);
+      addPageIfNeeded(12);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(11);
+      setSecondary();
+      
+      const splitText = doc.splitTextToSize(text, contentWidth);
+      doc.text(splitText, marginX, currentY);
+      currentY += splitText.length * 5 + 3;
+    }
+    // Bullet List item (- Item or * Item)
+    else if (line.startsWith("- ") || line.startsWith("* ")) {
+      const text = line.substring(2);
+      addPageIfNeeded(10);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(10.5);
+      setBodyText();
+
+      // Draw custom blue bullet point
+      doc.setFillColor(secondaryColor[0], secondaryColor[1], secondaryColor[2]);
+      doc.circle(marginX + 2.5, currentY - 1.2, 0.8, "F");
+
+      const splitText = doc.splitTextToSize(text, contentWidth - 6);
+      doc.text(splitText, marginX + 6, currentY);
+      currentY += splitText.length * 5 + 2;
+    }
+    // Normal Paragraph
+    else {
+      addPageIfNeeded(12);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(10.5);
+      setBodyText();
+
+      // Clean up markdown bold inline indicators (`**text**`) for clean rendering
+      const cleanLine = line.replace(/\*\*/g, "");
+
+      const splitText = doc.splitTextToSize(cleanLine, contentWidth);
+      
+      doc.text(splitText, marginX, currentY);
+      currentY += splitText.length * 5 + 3;
     }
   }
 
+  // Draw headers and footers on all pages
+  const totalPages = doc.getNumberOfPages();
+  for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+    doc.setPage(pageNum);
+    drawHeaderFooter(pageNum, totalPages);
+  }
+
+  // Save the PDF
   doc.save(`research-report-${jobId.slice(0, 8)}.pdf`);
 }

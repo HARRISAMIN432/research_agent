@@ -34,6 +34,9 @@ import uuid
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from langgraph.types import Command
+from fastapi.responses import Response
+from app.agent.model_router import ModelRouter
+from app.api.pdf_export import render_report_pdf
 
 from app.agent.checkpointer import get_async_checkpointer
 from app.agent.graph import build_graph
@@ -280,21 +283,6 @@ async def review_research(job_id: str, payload: ReviewRequest, request: Request)
 
 @router.get("/research/{job_id}/stream")
 async def reconnect_research_stream(job_id: str, request: Request):
-    """Reconnect to a job's current (or just-finished) event stream.
-
-    Send `Last-Event-ID: N` (a plain int, matching the `id: N` lines emitted
-    by event_stream.subscribe()) to resume after a disconnect instead of
-    replaying everything from the start. Omitting it replays the full
-    buffered history of whichever bus is currently registered for job_id.
-
-    If no bus is registered — either this job never streamed in this
-    process's lifetime, or its buffer already expired (see
-    event_stream.JOB_BUFFER_TTL_SECONDS) — falls back to a single synthetic
-    `{"type": "status", ...}` event built from the DB row, so the client
-    still gets *something* actionable (current status) instead of a bare
-    404 or a hung connection. A 404 is only raised if the job itself
-    doesn't exist at all.
-    """
     try:
         uuid.UUID(job_id)
     except ValueError:
@@ -353,4 +341,47 @@ async def get_research_job(job_id: str):
         query=job.query,
         created_at=job.created_at.isoformat(),
         updated_at=job.updated_at.isoformat(),
+    )
+    
+@router.get("/research/{job_id}/report.pdf")
+async def get_report_pdf(job_id: str):
+    job = jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"No research job with id={job_id}")
+ 
+    report = jobs.get_latest_report(job_id)
+    if report is None or not report.content:
+        raise HTTPException(
+            status_code=404,
+            detail="No report has been generated for this job yet.",
+        )
+ 
+    evidence_rows = jobs.get_evidence_for_job(job_id)
+ 
+    # Fresh router per request — same reasoning as everywhere else in this
+    # file (see CLAUDE.md's Phase 7 "Design decisions" #4): last_model_used
+    # is instance state, sharing one router across concurrent requests
+    # would leak fallback events between them.
+    router = ModelRouter()
+ 
+    try:
+        pdf_bytes = render_report_pdf(
+            title="Research Report",
+            query=job.query,
+            job_id=job_id,
+            status=job.status,
+            report_markdown=report.content,
+            evidence_rows=evidence_rows,
+            router=router,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.exception("PDF generation failed for job %s", job_id)
+        raise HTTPException(status_code=500, detail=f"PDF generation failed: {e}") from e
+ 
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="research-report-{job_id[:8]}.pdf"'
+        },
     )

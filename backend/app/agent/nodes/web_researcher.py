@@ -1,4 +1,16 @@
+"""
+PERFORMANCE PATCH (speed pass): fetch_page + extract_content per search
+result used to run strictly sequentially — for each of up to 8 subtasks,
+for each of up to 3 results, one blocking HTTP fetch at a time (up to 10s
+timeout each). Worst case that's 24 sequential fetches. fetch_page is
+I/O-bound (network wait), so a ThreadPoolExecutor gives real wall-clock
+parallelism here despite the GIL. search_web itself stays sequential per
+subtask (it's typically one fast API/DDG call, not the bottleneck) but
+subtasks now run concurrently too, and each subtask's page fetches run
+concurrently with each other.
+"""
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from app.agent.schemas import RawFinding
 from app.agent.state import ResearchState
@@ -9,17 +21,10 @@ from app.agent.tools.web_search import search_web
 logger = logging.getLogger("agent.nodes.web_researcher")
 
 RESULTS_PER_SUBTASK = 3
+MAX_FETCH_WORKERS = 8  # concurrent page fetches across all subtasks combined
 
-# Cheap relevance guard: below this fraction of overlap between the
-# subtask's significant words and the fetched content's words, we assume the
-# page isn't actually about the subtask (e.g. a dictionary definition page
-# fetched because a search backend degraded and matched on one stray word
-# like "explain" in "Explain the structure of the MCU") and drop it rather
-# than pass it downstream as evidence. This is intentionally a fast, no-LLM
-# heuristic, not a real relevance model — revisit if it starts rejecting
-# genuinely relevant pages that just phrase things differently.
 MIN_RELEVANCE_OVERLAP = 0.15
-MIN_SUBTASK_WORDS_FOR_CHECK = 3  # skip the check for very short/vague subtasks
+MIN_SUBTASK_WORDS_FOR_CHECK = 3
 
 _STOPWORDS = {
     "the", "a", "an", "of", "and", "or", "to", "in", "on", "for", "is", "are",
@@ -35,12 +40,37 @@ def _significant_words(text: str) -> set[str]:
 def _is_relevant(subtask_description: str, content: str) -> bool:
     subtask_words = _significant_words(subtask_description)
     if len(subtask_words) < MIN_SUBTASK_WORDS_FOR_CHECK:
-        return True  # too little signal in the subtask itself to judge fairly
-    content_words = _significant_words(content[:2000])  # head of content is enough
+        return True
+    content_words = _significant_words(content[:2000])
     if not content_words:
         return False
     overlap = len(subtask_words & content_words) / len(subtask_words)
     return overlap >= MIN_RELEVANCE_OVERLAP
+
+
+def _fetch_and_extract(subtask_id: str, subtask_description: str, result: dict) -> RawFinding | None:
+    """One unit of fetch work — runs inside the thread pool. Returns None
+    if the page couldn't be fetched/extracted or was filtered as
+    irrelevant, so the caller just filters out Nones."""
+    html = fetch_page(result["url"])
+    content = extract_content(html) if html else result.get("snippet", "")
+    if not content:
+        return None
+
+    if not _is_relevant(subtask_description, content):
+        logger.warning(
+            "Dropping likely-irrelevant page for subtask %s: %s",
+            subtask_id,
+            result["url"],
+        )
+        return None
+
+    return RawFinding(
+        subtask_id=subtask_id,
+        source=result["url"],
+        title=result.get("title", ""),
+        content=content,
+    )
 
 
 def web_researcher_node(state: ResearchState) -> dict:
@@ -49,35 +79,36 @@ def web_researcher_node(state: ResearchState) -> dict:
     errors: list[str] = []
 
     web_subtasks = [t for t in plan if t.kind in ("web", "both")]
+
+    # Phase 1: search_web per subtask. Kept sequential — these are single
+    # fast calls (Tavily/DDG), not the bottleneck, and doing them first
+    # (rather than inside the thread pool below) keeps the fetch pool
+    # entirely dedicated to the actually-slow part (page fetches).
+    fetch_jobs: list[tuple[str, str, dict]] = []  # (subtask_id, subtask_description, result)
     for subtask in web_subtasks:
         try:
             results = search_web(subtask.description, max_results=RESULTS_PER_SUBTASK)
         except Exception as e:  # noqa: BLE001
             errors.append(f"web_search failed for subtask {subtask.id}: {e}")
             continue
-
         for result in results:
-            html = fetch_page(result["url"])
-            content = extract_content(html) if html else result.get("snippet", "")
-            if not content:
-                continue
+            fetch_jobs.append((subtask.id, subtask.description, result))
 
-            if not _is_relevant(subtask.description, content):
-                logger.warning(
-                    "Dropping likely-irrelevant page for subtask %s: %s",
-                    subtask.id,
-                    result["url"],
-                )
-                continue
-
-            findings.append(
-                RawFinding(
-                    subtask_id=subtask.id,
-                    source=result["url"],
-                    title=result.get("title", ""),
-                    content=content,
-                )
-            )
+    # Phase 2: fetch + extract every (subtask, result) pair concurrently.
+    if fetch_jobs:
+        with ThreadPoolExecutor(max_workers=MAX_FETCH_WORKERS) as pool:
+            futures = {
+                pool.submit(_fetch_and_extract, subtask_id, subtask_description, result): result["url"]
+                for subtask_id, subtask_description, result in fetch_jobs
+            }
+            for future in as_completed(futures):
+                url = futures[future]
+                try:
+                    finding = future.result()
+                    if finding is not None:
+                        findings.append(finding)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"fetch/extract failed for {url}: {e}")
 
     logger.info("Web researcher produced %d findings across %d sub-tasks", len(findings), len(web_subtasks))
     return {"research_results": findings, "errors": errors}
