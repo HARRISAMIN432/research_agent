@@ -60,6 +60,7 @@ export function JobDetailStream({
   const [rejected, setRejected] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [connected, setConnected] = useState(true);
+  const [reconnectKey, setReconnectKey] = useState(0);
   const lastEventId = useRef<number>(0);
 
   useEffect(() => {
@@ -75,6 +76,7 @@ export function JobDetailStream({
           if (!cancelled) setStreamError(`Stream connection failed (${res.status}).`);
           return;
         }
+        setConnected(true);
         await readSseStream(
           res,
           (event, eventId) => {
@@ -94,7 +96,9 @@ export function JobDetailStream({
                 // stamp actually reflects progress instead of appearing
                 // stuck for the whole run.
                 setStatus((prev) =>
-                  prev === "planning" || prev === "pending" ? "researching" : prev
+                  prev === "planning" || prev === "pending" || prev === "awaiting_review"
+                    ? "researching"
+                    : prev
                 );
                 break;
               case "awaiting_review":
@@ -135,11 +139,16 @@ export function JobDetailStream({
     return () => {
       cancelled = true;
     };
-    // Reconnects fresh whenever the job id changes; within a single job the
-    // stream reads to completion (bus closes) or errors, matching how
-    // event_stream.JobEventBus.subscribe() terminates.
+    // Reconnects when the job id changes, or when reconnectKey is bumped
+    // (after a review is submitted). The backend closes the current
+    // JobEventBus the moment `awaiting_review` fires and opens a brand new
+    // bus for the resumed run once /review is called (see
+    // event_stream.create_bus's docstring) — so submitting a review always
+    // requires a fresh GET .../stream connection, not just clearing local
+    // state, or the resumed run's events (including the final report) are
+    // silently dropped.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId]);
+  }, [jobId, reconnectKey]);
 
   const isTerminal = status === "done" || status === "rejected" || status === "error";
 
@@ -166,8 +175,9 @@ export function JobDetailStream({
           payload={awaitingReview}
           onSubmitted={() => {
             setAwaitingReview(null);
-            setConnected(true);
             lastEventId.current = 0;
+            setRunLog([]); // new bus starts its own event-id sequence from 1
+            setReconnectKey((k) => k + 1);
           }}
         />
       )}

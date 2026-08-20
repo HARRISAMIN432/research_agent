@@ -21,29 +21,6 @@ from app.db.session import get_session
 
 logger = logging.getLogger("api.jobs")
 
-def list_jobs(limit: int = 50) -> list[_JobRef]:
-    """Most recent jobs first, for the job-history list page. `limit` is
-    capped defensively at 200 so a frontend bug can't ask for the whole
-    table."""
-    capped_limit = max(1, min(limit, 200))
-    with get_session() as session:
-        stmt = (
-            select(ResearchJob)
-            .order_by(ResearchJob.created_at.desc())
-            .limit(capped_limit)
-        )
-        rows = session.execute(stmt).scalars().all()
-        return [
-            _JobRef(
-                id=row.id,
-                status=row.status,
-                query=row.query,
-                created_at=row.created_at,
-                updated_at=row.updated_at,
-            )
-            for row in rows
-        ]
-
 
 def create_job(query: str) -> ResearchJob:
     with get_session() as session:
@@ -68,6 +45,30 @@ class _JobRef:
         self.query = query
         self.created_at = created_at
         self.updated_at = updated_at or created_at
+
+
+def list_jobs(limit: int = 50) -> list[_JobRef]:
+    """Most recent jobs first, for the job-history list page. `limit` is
+    capped defensively at 200 so a frontend bug can't ask for the whole
+    table."""
+    capped_limit = max(1, min(limit, 200))
+    with get_session() as session:
+        stmt = (
+            select(ResearchJob)
+            .order_by(ResearchJob.created_at.desc())
+            .limit(capped_limit)
+        )
+        rows = session.execute(stmt).scalars().all()
+        return [
+            _JobRef(
+                id=row.id,
+                status=row.status,
+                query=row.query,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+            )
+            for row in rows
+        ]
 
 
 def update_job_status(job_id: str, status: str) -> None:
