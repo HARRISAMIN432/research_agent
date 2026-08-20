@@ -130,23 +130,53 @@ def get_source_metadata(input: GetSourceMetadataInput) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--transport", default="stdio", choices=["stdio", "streamable-http"])
+
+    parser.add_argument(
+        "--transport",
+        default="stdio",
+        choices=["stdio", "streamable-http"],
+    )
+
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+    )
+
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+    )
+
     args = parser.parse_args()
 
     if args.transport == "streamable-http" and not settings.mcp_server_api_key:
         raise SystemExit(
             "Refusing to start research-mcp-server on --transport streamable-http "
-            "without MCP_SERVER_API_KEY set (was: zero-auth over the network, see "
-            "GAPS.md). Set MCP_SERVER_API_KEY in .env, or use --transport stdio for "
-            "local use."
+            "without MCP_SERVER_API_KEY set. Set MCP_SERVER_API_KEY in .env, "
+            "or use --transport stdio for local use."
         )
 
     logger.info(
-        "Starting research-mcp-server on transport=%s (auth=%s)",
+        "Starting research-mcp-server on transport=%s host=%s port=%s (auth=%s)",
         args.transport,
+        args.host,
+        args.port,
         "enabled" if settings.mcp_server_api_key else "disabled",
     )
-    mcp.run(transport=args.transport)
+
+    if args.transport == "streamable-http":
+        import uvicorn
+
+        app = mcp.streamable_http_app()
+
+        uvicorn.run(
+            app,
+            host=args.host,
+            port=args.port,
+        )
+    else:
+        mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":

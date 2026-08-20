@@ -20,9 +20,23 @@ from app.agent.tools.web_search import search_web
 
 logger = logging.getLogger("agent.nodes.web_researcher")
 
-RESULTS_PER_SUBTASK = 3
-MAX_FETCH_WORKERS = 8  # concurrent page fetches across all subtasks combined
+RESULTS_PER_SUBTASK = 2  # Reduced from 3
+MAX_FETCH_WORKERS = 4    # Reduced from 8 (fewer 403s)
+FETCH_TIMEOUT = 5        # Added explicit timeout
 
+# Skip known problematic domains
+SKIP_DOMAINS = {
+    'wikipedia.org', 'springer.com', 'nature.com', 
+    'sciencedirect.com', 'mdpi.com', 'ieee.org',
+    'acs.org', 'science.org', 'unfccc.int'
+}
+
+def _should_skip_url(url: str) -> bool:
+    for domain in SKIP_DOMAINS:
+        if domain in url.lower():
+            return True
+    return False
+    
 MIN_RELEVANCE_OVERLAP = 0.15
 MIN_SUBTASK_WORDS_FOR_CHECK = 3
 
@@ -52,7 +66,13 @@ def _fetch_and_extract(subtask_id: str, subtask_description: str, result: dict) 
     """One unit of fetch work — runs inside the thread pool. Returns None
     if the page couldn't be fetched/extracted or was filtered as
     irrelevant, so the caller just filters out Nones."""
-    html = fetch_page(result["url"])
+    url = result["url"]
+    if _should_skip_url(url):
+        logger.debug(f"Skipping known problematic URL: {url}")
+        return None
+    
+    html = fetch_page(url)
+    
     content = extract_content(html) if html else result.get("snippet", "")
     if not content:
         return None

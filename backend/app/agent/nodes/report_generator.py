@@ -1,11 +1,13 @@
 """
-Report generator with parallel chunk processing to avoid API token limits
-and maximize throughput.
+Report generator with parallel chunk processing, caching, and optimized prompts.
 """
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 import threading
+import hashlib
+from functools import lru_cache
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -16,123 +18,139 @@ from app.agent.state import ResearchState
 logger = logging.getLogger("agent.nodes.report_generator")
 
 # Configuration
-CHUNK_SIZE = 15  # Number of evidence items per chunk
-MAX_WORKERS = 8  # Maximum parallel API calls
-MAX_TOKENS_ESTIMATE = 80000  # Safe threshold for most models
-CHUNK_TIMEOUT = 120  # Seconds per chunk
+CHUNK_SIZE = 20  # Increased from 15 (more evidence per chunk = fewer chunks)
+MAX_WORKERS = 4  # Reduced from 8 to avoid rate limits
+MAX_TOKENS_ESTIMATE = 100000  # Increased slightly
+CHUNK_TIMEOUT = 90  # Reduced from 120
+SYNTHESIS_TIMEOUT = 60
 
-# Thread-local storage for router instances (each thread needs its own)
+# Thread-local storage for router instances
 _thread_local = threading.local()
 
-SYSTEM_PROMPT = """You are a senior elite research analyst. Write a comprehensive, highly rigorous, and professional corporate-academic research report strictly grounded in verified evidence.
+# Simple report cache
+_report_cache: Dict[str, tuple[float, str]] = {}
+CACHE_TTL = 3600  # 1 hour
 
-STRUCTURE AND SUBHEADINGS (You MUST use this exact structural outline):
-# [Formal Professional Title (derived from the query)]
+# Optimized prompts - shorter but maintain quality
+SYSTEM_PROMPT = """You are a senior research analyst producing a VERIFICATION-GRADE report — 
+your differentiator vs. a generic summary is that every claim is traceable to confidence-scored evidence.
 
-## 1. Executive Summary & Verdict Dashboard
-- Provide a high-level summary (4-6 sentences) answering the query directly with an objective, analytical verdict.
-- Include a bulleted "Evidence Scorecard" summarizing:
-  * Total Claims Evaluated: [count]
-  * Fully Verified: [count]
-  * Contested / Insufficiently Supported: [count]
-
-## 2. In-Depth Thematic Analysis
-Divide this section into professional, custom thematic subheadings based on the nature of the query (e.g., "## 2.1 Technical Architecture & Capabilities", "## 2.2 Market & Financial Performance", "## 2.3 Regulatory & Security Implications").
-- For each thematic section (e.g., 2.1, 2.2), write deep, analytical prose integrating all related claims.
-- CRITICAL: Each thematic subsection MUST be at least 200 words of thorough, detailed analysis. Expand on the context, background, and significance of each verified claim to meet this length.
-- Never compress multiple distinct claims into a single sentence.
-- Cite the source inline after each claim using standard bracketed format: `... [source: <source>]`.
-- Flag any claim with confidence below 0.6 with a prefix: `[Low Confidence Claim]`.
-
-## 3. Discrepancies & Contested Statements
-- Group all claims where `supports_claim` is false or verdict is contradicted/insufficient.
-- Detail exactly what was claimed vs. what the sources actually state, noting why they are contested or lack sufficient verification. This section MUST be at least 200 words of analysis if contested claims are present.
-
-## 4. Key Takeaways & Outlook
-- Provide a concise, bulleted list of the most critical strategic takeaways and their broader implications.
-
-EVIDENCE RULES:
-- Only state a claim as a fact if supports_claim is true.
-- If revision_notes are provided, address them directly in the draft."""
-
-# Chunk-specific prompt - focus on specific evidence subset
-CHUNK_SYSTEM_PROMPT = """You are writing a focused analytical section of an elite research report based on a subset of evidence.
-You will receive a query and a focused set of claims/evidence.
-
-Write a deep, highly professional thematic section that:
-1. Covers ALL evidence provided in this chunk.
-2. Uses a professional thematic heading, e.g., "## 2.1 Technical Architecture & Capabilities" or "## 2.2 Financial & Strategic Analysis" (customized to the topic).
-3. Follows the same evidence rules (cite sources using `... [source: <source>]`, flag low confidence).
-4. CRITICAL: The section content MUST be at least 200 words of thorough analysis. Explain the background context and strategic implications of each claim in detail.
-5. Is self-contained but doesn't include executive summary or key takeaways (those will be handled in synthesis).
-
-Focus ONLY on the evidence provided in this chunk."""
-
-# Synthesis prompt - combines chunks into final report
-SYNTHESIS_SYSTEM_PROMPT = """You are a senior report synthesizer. You will receive:
-1. A research query
-2. Multiple section drafts from a report (each already has proper markdown headings)
-3. The full evidence list for context
-
-Combine these sections into a complete, cohesive, and elite final research report matching this layout:
-# [Formal Professional Title]
+STRUCTURE:
+# [Professional Title]
 
 ## 1. Executive Summary & Verdict Dashboard
-- High-level verdict/summary (4-6 sentences).
-- Bulleted Evidence Scorecard:
-  * Total Claims Evaluated: [count]
-  * Fully Verified: [count]
-  * Contested / Insufficiently Supported: [count]
+- 4-6 sentences directly answering the query
+- Evidence Scorecard:
+  * Total Claims: [count]
+  * Verified (confidence >= 0.8): [count]
+  * Moderate confidence (0.6-0.8): [count]
+  * Contested/Insufficient (< 0.6): [count]
+  * Corroborated by 2+ independent sources: [count]
 
-## 2. In-Depth Thematic Analysis
-- Include all the section drafts here. Ensure logical ordering (e.g. 2.1, 2.2, 2.3), remove redundancies, and write smooth transitions between them.
-- CRITICAL: Ensure each thematic section (e.g. 2.1, 2.2) maintains its depth and is at least 200 words.
+## 2. Thematic Analysis
+- 2-5 thematic subsections grouped by theme, NOT by source
+- For each claim: state it, then tag it inline as (confidence: 0.XX, corroboration: N sources)
+- Cite every source used: [source: <source>]
+- Explicitly call out where sources AGREE vs. where only one source supports a claim
 
-## 3. Discrepancies & Contested Statements
-- Detail any contradicted or insufficient claims, contrasting the claim against what the evidence actually says. Ensure this section is at least 200 words if contested claims are present.
+## 3. Contested Claims
+- MUST list every claim with confidence < 0.6 or supports_claim=False, verbatim, with its confidence score
+- Explain WHY it's contested (conflicting sources, insufficient passage, weak quote match)
+- If this section would be empty, state explicitly: "No claims fell below the confidence threshold in this pass."
 
-## 4. Key Takeaways & Outlook
-- Bulleted strategic takeaways.
+## 4. Key Takeaways
+- Bulleted, each takeaway tagged with the confidence tier of the claims backing it
 
-Ensure all inline citations `[source: <source>]` are preserved exactly. Ensure the report has a formal, objective, and analytical tone."""
+## 5. Strategic Implications (R&D Lens)
+- What this evidence implies for build-vs-buy decisions, if applicable
+- Notable gaps: subtopics the query asked about where evidence coverage was thin or absent
+- Time-sensitivity: flag any claims that are likely to date quickly (fast-moving tech/market claims) vs. stable
+
+RULES:
+- Only state claims where supports_claim is true in sections 1-2
+- Never omit a confidence number when citing a claim
+- Address revision_notes if present
+- Do not write generic domain background not grounded in the provided evidence — if evidence is thin on a subtopic, say so rather than filling in from general knowledge"""
+
+CHUNK_SYSTEM_PROMPT = """Write a focused thematic section for a verification-grade research report.
+
+Create a professional heading (e.g., "## 2.1 Topic Analysis").
+For EVERY claim in this chunk: state it, tag inline with (confidence: 0.XX), and cite [source: <source>].
+If a claim's confidence < 0.6, still include it here but flag [Low Confidence] AND explain briefly why.
+If two+ pieces of evidence in this chunk support the same underlying fact, explicitly say "corroborated by N sources."
+Write thorough analysis (150+ words). Focus ONLY on evidence in this chunk — do not add outside knowledge."""
+
+SYNTHESIS_SYSTEM_PROMPT = """Synthesize these report sections into a complete final report.
+
+Combine sections smoothly, remove redundancies.
+Add Executive Summary (## 1. Executive Summary) and Key Takeaways (## 4. Key Takeaways).
+Preserve all citations [source: <source>].
+Output a cohesive, professional report."""
+
+
+def _get_cache_key(query: str, evidence_count: int, evidence_hash: str) -> str:
+    """Generate cache key for report."""
+    return hashlib.md5(f"{query}:{evidence_count}:{evidence_hash}".encode()).hexdigest()
+
+
+def _get_evidence_hash(evidence: List[Evidence]) -> str:
+    """Generate hash of evidence for caching."""
+    # Only hash first 10 items to keep it fast
+    sample = evidence[:10]
+    text = "".join(f"{e.claim}:{e.supports_claim}:{e.confidence:.2f}" for e in sample)
+    return hashlib.md5(text.encode()).hexdigest()
 
 
 def _get_thread_router(router: ModelRouter) -> ModelRouter:
     """Get or create a router instance for the current thread."""
     if not hasattr(_thread_local, "router"):
-        # Create a new router instance for this thread
-        # This ensures each thread has its own connection
         _thread_local.router = ModelRouter(
             primary=router.groq,
             fallback=router.gemini
         )
     return _thread_local.router
 
+def _corroboration_counts(evidence: List[Evidence]) -> Dict[str, int]:
+    """Count how many distinct sources support each claim_id."""
+    from collections import defaultdict
+    sources_by_claim = defaultdict(set)
+    for e in evidence:
+        if e.supports_claim and e.source:
+            sources_by_claim[e.claim_id].add(e.source)
+    return {cid: len(srcs) for cid, srcs in sources_by_claim.items()}
 
-def _estimate_tokens(text: str) -> int:
-    """Rough token estimation (4 chars per token for English)."""
-    return len(text) // 4
 
-
-def _format_evidence_batch(evidence_batch: List[Evidence]) -> str:
-    """Format a batch of evidence for the prompt."""
+def _format_evidence_batch(evidence_batch: List[Evidence], corroboration: Dict[str, int] = None) -> str:
+    corroboration = corroboration or {}
     lines = []
     for e in evidence_batch:
-        verdict = "SUPPORTED" if e.supports_claim else "NOT SUPPORTED"
+        verdict = "✓" if e.supports_claim else "✗"
+        corr = corroboration.get(e.claim_id, 1)
         lines.append(
-            f"- Claim: {e.claim}\n"
-            f"  Verdict: {verdict} (confidence {e.confidence:.2f})\n"
-            f"  Source: {e.source}\n"
-            f"  Quote: {e.quote!r}"
+            f"- {e.claim}\n"
+            f"  [{verdict}] confidence: {e.confidence:.2f} | corroboration: {corr} source(s) | source: {e.source}"
         )
-    return "\n".join(lines) if lines else "(no evidence gathered)"
+    return "\n".join(lines) if lines else "(no evidence)"
 
 
 def _should_chunk(evidence: List[Evidence]) -> bool:
-    """Determine if we need to chunk based on token estimation."""
-    formatted = _format_evidence_batch(evidence)
-    estimated_tokens = _estimate_tokens(formatted)
-    return estimated_tokens > MAX_TOKENS_ESTIMATE or len(evidence) > CHUNK_SIZE
+    """Determine if we need chunking based on evidence count."""
+    return len(evidence) > CHUNK_SIZE
+
+def _extract_text(content) -> str:
+    """Normalize LangChain message content to plain text — some providers
+    (Gemini especially) return a list of content blocks instead of a str."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                parts.append(block.get("text", ""))
+        return "".join(parts)
+    return str(content) if content else ""
 
 
 def _generate_chunk(
@@ -142,43 +160,32 @@ def _generate_chunk(
     total_chunks: int,
     router: ModelRouter,
     revision_notes: str = None,
-    subtask_info: str = "",
 ) -> Dict[str, Any]:
     """
     Generate a report section for a chunk of evidence.
-    This function is designed to run in a thread pool.
     """
-    # Get thread-specific router
     thread_router = _get_thread_router(router)
     
     evidence_block = _format_evidence_batch(evidence_batch)
     supported_count = sum(1 for e in evidence_batch if e.supports_claim)
     
-    # Determine section topic from evidence
+    # Extract topic from evidence for heading
     topics = set()
-    for e in evidence_batch:
-        # Try to extract topic from claim or evidence
-        claim_words = e.claim.split()[:5]
-        if claim_words:
-            topics.add(" ".join(claim_words[:3]))
+    for e in evidence_batch[:5]:  # Sample first 5
+        words = e.claim.split()[:4]
+        if words:
+            topics.add(" ".join(words[:2]))
     
-    topic_heading = f"## Section {chunk_num}"
-    if topics:
-        # Use the most common topic or first one
-        topic = list(topics)[0].title()
-        topic_heading = f"## {topic}"
+    topic = list(topics)[0] if topics else "Analysis"
+    topic_heading = f"## 2.{chunk_num} {topic.title()} Analysis"
 
     user_content = (
         f"Query: {query}\n\n"
-        f"Chunk {chunk_num} of {total_chunks}\n"
-        f"Section heading to use: {topic_heading}\n"
-        f"Supported claims in this chunk: {supported_count}\n\n"
-        f"Evidence for this section:\n{evidence_block}"
+        f"Section: {topic_heading}\n"
+        f"Evidence ({supported_count} supported):\n{evidence_block}"
     )
-    if subtask_info:
-        user_content += f"\n\nSubtask context: {subtask_info}"
     if revision_notes:
-        user_content += f"\n\nRevision notes:\n{revision_notes}"
+        user_content += f"\n\nRevision: {revision_notes}"
 
     try:
         response = thread_router.invoke(
@@ -187,9 +194,8 @@ def _generate_chunk(
                 HumanMessage(content=user_content),
             ]
         )
-        draft = response.content
+        draft = _extract_text(response.content)
         
-        # Ensure the chunk has a proper heading
         if not draft.strip().startswith("##"):
             draft = f"{topic_heading}\n\n{draft}"
             
@@ -201,53 +207,22 @@ def _generate_chunk(
             "model_used": thread_router.last_model_used,
         }
     except Exception as e:
-        logger.error(f"Chunk {chunk_num} generation failed: {e}")
+        logger.error(f"Chunk {chunk_num} failed: {e}")
         return {
             "success": False,
             "chunk_num": chunk_num,
-            "content": f"{topic_heading}\n\nError generating this section: {str(e)}",
-            "evidence_count": len(evidence_batch),
+            "content": f"{topic_heading}\n\nError: {str(e)}",
             "error": str(e),
         }
 
 
-def _group_evidence_by_subtask(evidence: List[Evidence], state: ResearchState) -> Dict[str, List[Evidence]]:
-    """Group evidence by subtask for better organization."""
-    grouped = {}
-    
-    # Build claim_id -> subtask_id mapping
-    claim_to_subtask = {}
-    for claim in state.get("claims", []):
-        claim_to_subtask[claim.id] = claim.subtask_id
-    
-    for e in evidence:
-        subtask_id = claim_to_subtask.get(e.claim_id, "unknown")
-        grouped.setdefault(subtask_id, []).append(e)
-    
-    return grouped
-
-
-def _create_balanced_chunks(evidence: List[Evidence], max_chunk_size: int = CHUNK_SIZE) -> List[List[Evidence]]:
+def _create_balanced_chunks(evidence: List[Evidence]) -> List[List[Evidence]]:
     """Create balanced chunks from evidence."""
     chunks = []
-    current_chunk = []
-    current_size = 0
+    chunk_size = max(5, min(CHUNK_SIZE, len(evidence) // 2 + 1))
     
-    for e in evidence:
-        # Estimate size of this evidence item (chars)
-        size = len(e.claim) + len(e.quote)
-        
-        # If adding this evidence would exceed chunk size, start new chunk
-        if current_size + size > max_chunk_size * 100 and current_chunk:
-            chunks.append(current_chunk)
-            current_chunk = []
-            current_size = 0
-        
-        current_chunk.append(e)
-        current_size += size
-    
-    if current_chunk:
-        chunks.append(current_chunk)
+    for i in range(0, len(evidence), chunk_size):
+        chunks.append(evidence[i:i+chunk_size])
     
     return chunks
 
@@ -259,19 +234,14 @@ def _generate_parallel_chunks(
     revision_notes: str = None,
     max_workers: int = MAX_WORKERS,
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """
-    Generate all chunks in parallel using ThreadPoolExecutor.
-    Returns (successful_results, failed_results).
-    """
+    """Generate all chunks in parallel."""
     successful = []
     failed = []
     total_chunks = len(chunks)
     
-    logger.info(f"Generating {total_chunks} chunks in parallel with {max_workers} workers")
+    logger.info(f"Generating {total_chunks} chunks with {min(max_workers, total_chunks)} workers")
     
-    # Use ThreadPoolExecutor for parallel execution
     with ThreadPoolExecutor(max_workers=min(max_workers, total_chunks)) as executor:
-        # Submit all chunk generation tasks
         future_to_chunk = {
             executor.submit(
                 _generate_chunk,
@@ -281,187 +251,190 @@ def _generate_parallel_chunks(
                 total_chunks,
                 router,
                 revision_notes,
-                f"Subtask group {i+1}",  # Optional subtask info
             ): i
             for i, chunk in enumerate(chunks)
         }
         
-        # Collect results as they complete
         for future in as_completed(future_to_chunk):
             chunk_index = future_to_chunk[future]
             try:
                 result = future.result(timeout=CHUNK_TIMEOUT)
                 if result["success"]:
                     successful.append(result)
-                    logger.info(f"Chunk {result['chunk_num']} completed successfully")
+                    logger.debug(f"Chunk {result['chunk_num']} completed")
                 else:
                     failed.append(result)
-                    logger.warning(f"Chunk {result['chunk_num']} failed: {result.get('error', 'Unknown error')}")
+                    logger.warning(f"Chunk {result['chunk_num']} failed")
             except Exception as e:
-                logger.error(f"Chunk {chunk_index + 1} timed out or crashed: {e}")
+                logger.error(f"Chunk {chunk_index + 1} timed out: {e}")
                 failed.append({
                     "success": False,
                     "chunk_num": chunk_index + 1,
-                    "content": f"## Section {chunk_index + 1}\n\nError: {str(e)}",
+                    "content": f"## Section {chunk_index + 1}\n\nError: timeout",
                     "error": str(e),
                 })
     
-    # Sort chunks by number for consistent ordering
     successful.sort(key=lambda x: x["chunk_num"])
     failed.sort(key=lambda x: x["chunk_num"])
     
-    logger.info(f"Completed: {len(successful)} successful, {len(failed)} failed chunks")
     return successful, failed
 
 
 def _synthesize_report(
     query: str,
     successful_chunks: List[Dict[str, Any]],
-    failed_chunks: List[Dict[str, Any]],
     all_evidence: List[Evidence],
     router: ModelRouter,
     revision_notes: str = None,
 ) -> str:
-    """Synthesize all chunks into final report."""
-    # Combine successful chunks
-    combined_sections = "\n\n".join(
-        chunk["content"]
-        for chunk in successful_chunks
-    )
+    """Synthesize chunks into final report."""
+    combined_sections = "\n\n".join(c["content"] for c in successful_chunks)
     
-    # Add failed chunks as warnings
-    if failed_chunks:
-        error_sections = "\n\n".join(
-            chunk["content"]
-            for chunk in failed_chunks
-        )
-        combined_sections += f"\n\n## Generation Errors\n\nThe following sections encountered errors:\n\n{error_sections}"
-
-    evidence_summary = _format_evidence_batch(all_evidence)
-    supported_count = sum(1 for e in all_evidence if e.supports_claim)
+    # Build evidence summary
+    total = len(all_evidence)
+    supported = sum(1 for e in all_evidence if e.supports_claim)
+    
+    evidence_summary = _format_evidence_batch(all_evidence[:10])  # Only show first 10
+    if len(all_evidence) > 10:
+        evidence_summary += f"\n... and {len(all_evidence) - 10} more items"
 
     user_content = (
         f"Query: {query}\n\n"
-        f"Total supported claims: {supported_count}\n\n"
-        f"Section drafts to synthesize:\n{combined_sections}\n\n"
-        f"Full evidence list for reference:\n{evidence_summary}"
+        f"Evidence: {supported}/{total} verified\n\n"
+        f"Sections to synthesize:\n{combined_sections}\n\n"
+        f"Full evidence summary:\n{evidence_summary}"
     )
     if revision_notes:
-        user_content += f"\n\nRevision notes:\n{revision_notes}"
+        user_content += f"\n\nRevision: {revision_notes}"
 
     try:
         response = router.invoke(
             [
                 SystemMessage(content=SYNTHESIS_SYSTEM_PROMPT),
                 HumanMessage(content=user_content),
-            ]
+            ],
+            timeout=SYNTHESIS_TIMEOUT
         )
-        return response.content
+        return _extract_text(response.content)
     except Exception as e:
-        logger.error(f"Synthesis failed: {e}")
-        # Fallback: just join chunks with a header
-        return f"# Research Report\n\n{combined_sections}"
+        logger.warning(f"Synthesis failed: {e}, using fallback")
+        # Fallback: combine chunks with basic structure
+        return f"# Research Report\n\n## 1. Executive Summary\n\nReport generated from {supported}/{total} verified claims.\n\n{combined_sections}\n\n## 4. Key Takeaways\n\n- Based on {total} claims evaluated"
 
 
 def _generate_single_report(state: ResearchState, router: ModelRouter) -> dict:
-    """Original single-call report generation for small evidence sets."""
-    evidence_block = _format_evidence_batch(state.get("evidence", []))
+    """Single-call report generation for small evidence sets."""
+    evidence = state.get("evidence", [])
+    evidence_block = _format_evidence_batch(evidence)
+    supported_count = sum(1 for e in evidence if e.supports_claim)
     revision_notes = state.get("revision_notes")
-    supported_count = sum(1 for e in state.get("evidence", []) if e.supports_claim)
 
     user_content = (
         f"Query: {state['query']}\n\n"
-        f"Supported claim count: {supported_count} "
-        f"(use this to judge how thorough the report should be — "
-        f"see LENGTH AND STRUCTURE in your instructions)\n\n"
-        f"Evidence:\n{evidence_block}"
+        f"Evidence ({supported_count} supported):\n{evidence_block}"
     )
     if revision_notes:
-        user_content += f"\n\nRevision notes from human reviewer:\n{revision_notes}"
+        user_content += f"\n\nRevision: {revision_notes}"
 
     try:
         response = router.invoke(
             [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=user_content)]
         )
-        draft = response.content
+        return {"report_draft": _extract_text(response.content), "model_used": router.last_model_used}
     except Exception as e:
         logger.error("Report generation failed: %s", e)
-        draft = f"Report generation failed: {e}"
-
-    return {"report_draft": draft, "model_used": router.last_model_used}
+        return {"report_draft": f"Report generation failed: {e}", "model_used": None}
 
 
 def report_generator_node(state: ResearchState, router: ModelRouter) -> dict:
-    """
-    Main entry point for report generation.
-    Automatically chunks evidence and processes in parallel if needed.
-    """
+    """Main entry point with caching and chunking."""
+    start_time = time.time()
     evidence = state.get("evidence", [])
     query = state["query"]
     revision_notes = state.get("revision_notes")
     
-    # If no evidence, return early
     if not evidence:
         return {
-            "report_draft": "# Research Report\n\nNo evidence was gathered for this query.",
+            "report_draft": "# Research Report\n\nNo evidence was gathered.",
             "model_used": router.last_model_used
         }
     
-    # Check if we need chunking
+    # Check cache
+    evidence_hash = _get_evidence_hash(evidence)
+    cache_key = _get_cache_key(query, len(evidence), evidence_hash)
+    
+    if cache_key in _report_cache:
+        timestamp, cached_report = _report_cache[cache_key]
+        if time.time() - timestamp < CACHE_TTL:
+            logger.info(f"Returning cached report ({len(evidence)} evidence items)")
+            return {"report_draft": cached_report, "model_used": "cache"}
+    
+    # Decide if chunking needed
     if not _should_chunk(evidence):
-        logger.info(f"Generating single report with {len(evidence)} evidence items")
-        return _generate_single_report(state, router)
+        logger.info(f"Generating single report ({len(evidence)} items)")
+        result = _generate_single_report(state, router)
+    else:
+        logger.info(f"Chunking {len(evidence)} evidence items")
+        
+        # Group evidence by subtask for organization
+        claim_to_subtask = {
+            claim.id: claim.subtask_id 
+            for claim in state.get("claims", [])
+        }
+        
+        grouped = {}
+        for e in evidence:
+            subtask_id = claim_to_subtask.get(e.claim_id, "unknown")
+            grouped.setdefault(subtask_id, []).append(e)
+        
+        # Create balanced chunks
+        all_chunks = []
+        for ev_list in grouped.values():
+            all_chunks.extend(_create_balanced_chunks(ev_list))
+        
+        if len(all_chunks) <= 1:
+            return _generate_single_report(state, router)
+        
+        # Generate chunks in parallel
+        successful, failed = _generate_parallel_chunks(
+            query=query,
+            chunks=all_chunks,
+            router=router,
+            revision_notes=revision_notes,
+            max_workers=min(MAX_WORKERS, len(all_chunks)),
+        )
+        
+        if not successful:
+            logger.warning("All chunks failed, falling back to single report")
+            return _generate_single_report(state, router)
+        
+        if len(successful) == 1:
+            draft = successful[0]["content"]
+            if not draft.strip().startswith("#"):
+                draft = f"# Research Report\n\n{draft}"
+            result = {"report_draft": draft, "model_used": successful[0].get("model_used")}
+        else:
+            # Synthesize
+            logger.info(f"Synthesizing {len(successful)} chunks")
+            final_report = _synthesize_report(
+                query=query,
+                successful_chunks=successful,
+                all_evidence=evidence,
+                router=router,
+                revision_notes=revision_notes,
+            )
+            result = {"report_draft": final_report, "model_used": router.last_model_used}
     
-    logger.info(f"Chunking report generation: {len(evidence)} evidence items")
+    # Cache result
+    draft = result.get("report_draft")
+    if draft and len(draft) > 200:
+        _report_cache[cache_key] = (time.time(), draft)
+        # Limit cache size
+        if len(_report_cache) > 50:
+            oldest = min(_report_cache.keys(), key=lambda k: _report_cache[k][0])
+            del _report_cache[oldest]
     
-    # Group evidence by subtask for better organization
-    grouped_evidence = _group_evidence_by_subtask(evidence, state)
+    elapsed = time.time() - start_time
+    logger.info(f"Report generation completed in {elapsed:.2f}s")
     
-    # Create balanced chunks from grouped evidence
-    all_chunks = []
-    for subtask_id, ev_list in grouped_evidence.items():
-        subtask_chunks = _create_balanced_chunks(ev_list)
-        all_chunks.extend(subtask_chunks)
-    
-    # If chunks are too few, just use single report
-    if len(all_chunks) <= 1:
-        logger.info("Only one chunk needed, using single report generation")
-        return _generate_single_report(state, router)
-    
-    logger.info(f"Split evidence into {len(all_chunks)} chunks for parallel processing")
-    
-    # Generate chunks in parallel
-    successful, failed = _generate_parallel_chunks(
-        query=query,
-        chunks=all_chunks,
-        router=router,
-        revision_notes=revision_notes,
-        max_workers=min(MAX_WORKERS, len(all_chunks)),
-    )
-    
-    # If all chunks failed, fall back to single report
-    if not successful:
-        logger.warning("All chunks failed, falling back to single report generation")
-        return _generate_single_report(state, router)
-    
-    # If only one chunk succeeded, use it directly
-    if len(successful) == 1:
-        logger.info("Only one chunk succeeded, using it directly")
-        draft = successful[0]["content"]
-        # Add title and summary if missing
-        if not draft.strip().startswith("#"):
-            draft = f"# Research Report\n\n{draft}"
-        return {"report_draft": draft, "model_used": router.last_model_used}
-    
-    # Synthesize final report from all chunks
-    logger.info(f"Synthesizing {len(successful)} successful chunks into final report")
-    final_report = _synthesize_report(
-        query=query,
-        successful_chunks=successful,
-        failed_chunks=failed,
-        all_evidence=evidence,
-        router=router,
-        revision_notes=revision_notes,
-    )
-    
-    return {"report_draft": final_report, "model_used": router.last_model_used}
+    return result

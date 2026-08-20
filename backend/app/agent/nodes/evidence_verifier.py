@@ -37,7 +37,8 @@ claims, rather than silently dropping or mis-assigning verdicts.
 """
 import logging
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -51,7 +52,9 @@ logger = logging.getLogger("agent.nodes.evidence_verifier")
 
 LOW_CONFIDENCE_THRESHOLD = 0.6
 MAX_CLAIMS = 25
-MAX_WORKERS = 6  # concurrent subtask threads for extraction/verification
+MAX_WORKERS = 5  # concurrent subtask threads for extraction/verification
+CLAIM_EXTRACTION_TIMEOUT = 30  # 30 seconds for extraction
+VERIFICATION_TIMEOUT = 45  # 45 seconds for verification
 
 EXTRACT_SYSTEM_PROMPT = """You are a research claim extraction system.
 
@@ -155,9 +158,7 @@ def _extract_claims_for_subtask(
 
 
 def _extract_claims(state: ResearchState, router: ModelRouter) -> list[Claim]:
-    """Extraction across subtasks now runs concurrently (was: sequential
-    for-loop). Each subtask's extraction call is independent of the
-    others, so there's no correctness reason for them to be serial."""
+    """Extraction across subtasks with timeout handling."""
     findings = state.get("research_results", [])
     docs = state.get("retrieved_docs", [])
     plan = state.get("plan", [])
@@ -182,20 +183,50 @@ def _extract_claims(state: ResearchState, router: ModelRouter) -> list[Claim]:
         return []
 
     claims: list[Claim] = []
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+    total_subtasks = len(subtasks_with_excerpts)
+    workers = min(MAX_WORKERS, total_subtasks)
+    
+    logger.info(f"Extracting claims from {total_subtasks} subtasks with {workers} workers (timeout: {CLAIM_EXTRACTION_TIMEOUT}s)")
+    
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(_extract_claims_for_subtask, subtask, excerpts, state["query"], router): subtask.id
             for subtask, excerpts in subtasks_with_excerpts
         }
-        for future in as_completed(futures):
-            subtask_id = futures[future]
-            try:
-                claims.extend(future.result())
-            except Exception as e:  # noqa: BLE001
-                logger.error("Claim extraction thread failed for subtask %s: %s", subtask_id, e)
+        
+        completed = 0
+        start_time = time.time()
+        
+        try:
+            for future in as_completed(futures, timeout=CLAIM_EXTRACTION_TIMEOUT):
+                subtask_id = futures[future]
+                try:
+                    result = future.result()
+                    if result:
+                        claims.extend(result)
+                        logger.info(f"Subtask {subtask_id}: extracted {len(result)} claims")
+                    completed += 1
+                except Exception as e:
+                    logger.error("Claim extraction thread failed for subtask %s: %s", subtask_id, e)
+                    
+        except TimeoutError:
+            elapsed = time.time() - start_time
+            pending = {futures[future]: future for future in futures if not future.done()}
+            logger.warning(
+                f"Claim extraction timed out after {elapsed:.1f}s. "
+                f"{len(pending)} of {total_subtasks} subtasks still pending: {list(pending.keys())}"
+            )
+            # Cancel pending futures
+            for future in pending.values():
+                future.cancel()
+            
+            if not claims:
+                logger.error("No claims extracted before timeout - this may indicate slow API responses")
+                # Return empty list to avoid further errors
+                return []
 
     claims = claims[:MAX_CLAIMS]
-    logger.info("Extracted %d claims", len(claims))
+    logger.info("Extracted %d claims from %d subtasks", len(claims), completed)
     return claims
 
 
@@ -347,26 +378,55 @@ def evidence_verifier_node(state: ResearchState, router: ModelRouter) -> dict:
 
     evidence: list[Evidence] = []
     if claims_by_subtask:
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        total_subtasks = len(claims_by_subtask)
+        workers = min(MAX_WORKERS, total_subtasks)
+        logger.info(f"Verifying claims from {total_subtasks} subtasks with {workers} workers (timeout: {VERIFICATION_TIMEOUT}s)")
+        
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
                 pool.submit(_verify_claims_for_subtask, subtask_claims, state, router): subtask_id
                 for subtask_id, subtask_claims in claims_by_subtask.items()
             }
-            for future in as_completed(futures):
-                subtask_id = futures[future]
-                try:
-                    evidence.extend(future.result())
-                except Exception as e:  # noqa: BLE001
-                    logger.error("Verification thread failed for subtask %s: %s", subtask_id, e)
+            
+            completed = 0
+            start_time = time.time()
+            
+            try:
+                for future in as_completed(futures, timeout=VERIFICATION_TIMEOUT):
+                    subtask_id = futures[future]
+                    try:
+                        result = future.result()
+                        if result:
+                            evidence.extend(result)
+                            logger.info(f"Subtask {subtask_id}: verified {len(result)} claims")
+                        completed += 1
+                    except Exception as e:
+                        logger.error("Verification thread failed for subtask %s: %s", subtask_id, e)
+                        
+            except TimeoutError:
+                elapsed = time.time() - start_time
+                pending = {futures[future]: future for future in futures if not future.done()}
+                logger.warning(
+                    f"Verification timed out after {elapsed:.1f}s. "
+                    f"{len(pending)} of {total_subtasks} subtasks still pending: {list(pending.keys())}"
+                )
+                # Cancel pending futures
+                for future in pending.values():
+                    future.cancel()
+                
+                if not evidence:
+                    logger.error("No evidence verified before timeout - this may indicate slow API responses")
+                    # Return empty evidence list
 
     low_confidence_ids = [e.claim_id for e in evidence if e.confidence < LOW_CONFIDENCE_THRESHOLD]
     pass_number = state.get("verification_pass", 0) + 1
 
     logger.info(
-        "Verification pass %d: %d claims, %d low-confidence",
+        "Verification pass %d: %d claims, %d low-confidence, %d verified",
         pass_number,
         len(claims),
         len(low_confidence_ids),
+        len(evidence),
     )
 
     return {
